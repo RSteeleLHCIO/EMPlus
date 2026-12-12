@@ -2178,14 +2178,43 @@ app.get("/api/ownership/history/:entityId", async (req, res) => {
           changedBy: row.changedBy || null,
         });
       }
-      periodsBySetId.get(row.setId).owners.push({
-        from: row.from,
-        percent: row.percent,
+      const period = periodsBySetId.get(row.setId);
+      // changedAt is recorded per row so same-period duplicate owner rows (a data
+      // artifact some past edits could leave behind) can be de-duplicated below by
+      // keeping only the most recently changed row for each owner.
+      period.owners.push({ from: row.from, percent: row.percent, changedAt: row.changedAt || null });
+      // Track the period's own changedAt as the latest of its rows, so date-collision
+      // resolution below prefers whichever period was actually edited most recently.
+      if ((row.changedAt || "") > (period.changedAt || "")) period.changedAt = row.changedAt || null;
+    });
+
+    // A period must never have more than one ownership record for the same owner —
+    // keep only the most recently changed row per owner.
+    periodsBySetId.forEach((period) => {
+      const latestByOwner = new Map();
+      period.owners.forEach((owner) => {
+        const existing = latestByOwner.get(owner.from);
+        if (!existing || (owner.changedAt || "") >= (existing.changedAt || "")) {
+          latestByOwner.set(owner.from, owner);
+        }
       });
+      period.owners = Array.from(latestByOwner.values()).map(({ from, percent }) => ({ from, percent }));
+    });
+
+    // An effective date is a point in time — two setIds sharing the same effectiveFrom
+    // represent the same correction made twice (e.g. an older "update-period" edit that
+    // left its prior rows behind), not two distinct historical periods. Keep only the
+    // most recently changed setId for each date.
+    const latestBySameDate = new Map();
+    periodsBySetId.forEach((period) => {
+      const existing = latestBySameDate.get(period.effectiveFrom);
+      if (!existing || (period.changedAt || "") >= (existing.changedAt || "")) {
+        latestBySameDate.set(period.effectiveFrom, period);
+      }
     });
 
     // Convert to array and sort by effectiveFrom (oldest first for computing effectiveTo)
-    let periods = Array.from(periodsBySetId.values()).sort((a, b) => {
+    let periods = Array.from(latestBySameDate.values()).sort((a, b) => {
       const aDate = a.effectiveFrom || "0001-01-01";
       const bDate = b.effectiveFrom || "0001-01-01";
       return aDate.localeCompare(bDate); // oldest first
@@ -2306,15 +2335,40 @@ app.put("/api/ownership/update-period", async (req, res) => {
       }
     }
 
-    // Update all records with this setId in history table to match the new date
+    // Replace all history rows for this setId to match the submitted owners/date.
+    // Previously this only copied each old row's effectiveFrom forward and kept its
+    // stale `from`/`percent`, so owner/percent edits (and added/removed owners) never
+    // reached history — only the current table got the new values. That made
+    // GET /api/ownership/history (the source for the owners dialog and timeline)
+    // keep showing the ownership set as it was when the setId was first created.
     const historyRows = await queryOwnershipHistory(client);
     const historyRecords = historyRows.filter((r) => r.type === "owns" && r.to === toId && r.setId === setId);
-    for (const record of historyRecords) {
-      await deleteOwnershipHistory(client, record.ownershipHistoryKey);
-      const updatedRecord = { ...record, effectiveFrom: newFromDate };
-      // Remove stored effectiveTo since we'll compute it
-      delete updatedRecord.effectiveTo;
-      await putOwnershipHistory(updatedRecord);
+    // wasCurrent is a set-level flag (whether this period was ever the live "current"
+    // ownership) — preserve it from the existing rows rather than resetting it.
+    const wasCurrent = historyRecords.find((r) => r.wasCurrent !== undefined)?.wasCurrent ?? true;
+    await Promise.all(historyRecords.map((record) => deleteOwnershipHistory(client, record.ownershipHistoryKey)));
+
+    const newOwners = (owners && Array.isArray(owners) && owners.length > 0)
+      ? owners
+      : entityRecords.map((r) => ({ from: r.from, percent: r.percent }));
+    const historyNow = new Date().toISOString();
+    for (const owner of newOwners) {
+      const from = normalizeClientId(client, owner.from);
+      await putOwnershipHistory({
+        clientId: client,
+        ownershipHistoryKey: makeOwnershipHistoryKey({ to: toId, effectiveFrom: newFromDate, from, setId }),
+        id: `owns-${from}-${toId}`,
+        type: "owns",
+        from,
+        to: toId,
+        percent: owner.percent,
+        effectiveFrom: newFromDate,
+        // Do NOT store effectiveTo - it will be computed from the next period
+        setId,
+        changedAt: historyNow,
+        changedBy: req.auth.loginId,
+        wasCurrent,
+      });
     }
 
     res.json({ setId, newEffectiveFrom: newFromDate });

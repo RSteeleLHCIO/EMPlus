@@ -19,7 +19,11 @@ const _MONTH_NAMES = {
 
 function _dateToIso(d) {
     if (!(d instanceof Date) || isNaN(d.getTime())) return "";
-    const y = d.getUTCFullYear();
+    // Zero-pad the year to at least 4 digits — a 1-3 digit year (e.g. from a
+    // partially-typed native date input's year segment) would otherwise produce
+    // a non-conformant "202-01-15"-style string that <input type="date"> silently
+    // rejects (resetting the whole field) when it's fed back in as its value.
+    const y = String(d.getUTCFullYear()).padStart(4, "0");
     const m = String(d.getUTCMonth() + 1).padStart(2, "0");
     const day = String(d.getUTCDate()).padStart(2, "0");
     return `${y}-${m}-${day}`;
@@ -76,7 +80,14 @@ export function normalizeDateInput(raw) {
     // ── ISO 8601 with optional time component: "2024-01-15" or "2024-01-15T…" ─
     const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
     if (iso) {
-        const d = new Date(Date.UTC(+iso[1], +iso[2] - 1, +iso[3]));
+        const y = +iso[1];
+        const d = new Date(Date.UTC(y, +iso[2] - 1, +iso[3]));
+        // Date.UTC()/`new Date()` silently treat a 2-digit year (0-99) as 1900+year
+        // (a legacy JS quirk). A native <input type="date"> reports a zero-padded
+        // partial year like "0002" while the year is still being typed one digit
+        // at a time, which would otherwise come out here as 1902. Reject it instead
+        // of returning a shifted, bogus year — "0002" isn't a real year anyway.
+        if (d.getUTCFullYear() !== y) return "";
         return _dateToIso(d);
     }
 

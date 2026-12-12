@@ -331,6 +331,49 @@ const NodeImageField = ({ kind, value, onChange, apiBase, token }) => {
   );
 };
 
+// A native <input type="date">'s per-segment typing buffer (e.g. letting you type
+// a 4-digit year one digit at a time) only survives if the DOM is left alone while
+// the user is mid-edit. A plain controlled <input value={...}> gets its DOM value
+// forcibly rewritten by React on *every* render of the surrounding form — including
+// renders triggered by something completely unrelated (e.g. editing a different
+// field) — which wipes out whatever the user has typed so far (all segments, not
+// just the one being edited). To avoid that, this input is uncontrolled: the DOM
+// value is only synced imperatively, and only when the committed `value` prop
+// actually changes (e.g. loading a different record), never on incidental re-renders.
+const DateDdInput = ({ value, onChange, ...props }) => {
+  const inputRef = useRef(null);
+
+  useEffect(() => {
+    const desired = normalizeDateInput(value) || "";
+    if (inputRef.current && inputRef.current.value !== desired) {
+      inputRef.current.value = desired;
+    }
+  }, [value]);
+
+  return (
+    <input
+      {...props}
+      ref={inputRef}
+      type="date"
+      defaultValue={normalizeDateInput(value) || ""}
+      onChange={(e) => {
+        // Ignore incomplete/unparsable intermediate keystrokes (e.g. a partially
+        // typed year) so we don't commit garbage back to state; onBlur below
+        // handles the case where the user leaves the field still incomplete.
+        const normalized = normalizeDateInput(e.target.value);
+        if (!normalized) return;
+        onChange(normalized);
+      }}
+      onBlur={(e) => {
+        if (!normalizeDateInput(e.target.value)) {
+          if (inputRef.current) inputRef.current.value = "";
+          onChange("");
+        }
+      }}
+    />
+  );
+};
+
 const renderDdField = (field, value, onChange, { apiBase, token, node, nodeList, relList, ownershipTimeline, onOwnershipClick } = {}) => {
   const { fieldId, prompt, dataType, multiValue, validValues, phoneTypes } = field;
 
@@ -509,13 +552,22 @@ const renderDdField = (field, value, onChange, { apiBase, token, node, nodeList,
     );
   }
 
+  if (dataType === "date") {
+    return (
+      <div className="form-row">
+        <label className="form-label">{prompt}</label>
+        <DateDdInput className="form-input" value={value} onChange={onChange} autoComplete="off" data-lpignore="true" />
+      </div>
+    );
+  }
+
   return (
     <div className="form-row">
       <label className="form-label">{prompt}</label>
       <input
         className="form-input"
         type={dataTypeToHtmlInput(dataType)}
-        value={dataType === "date" ? (normalizeDateInput(value) || "") : (value || "")}
+        value={value || ""}
         onChange={(e) => onChange(e.target.value)}
         autoComplete="off"
         data-lpignore="true"
@@ -590,6 +642,14 @@ const formatRel = (rel) => {
     return rel.role ? `employs (${rel.role})` : "employs";
   }
   return rel.type;
+};
+
+// Rounds a percent value to avoid binary floating-point noise from summing
+// decimal inputs (e.g. 42.94 + 42.94 + ... + 4.373 -> 185.12999999999998).
+const roundPercent = (value, decimals = 6) => {
+  const factor = 10 ** decimals;
+  const rounded = Math.round((value + Number.EPSILON) * factor) / factor;
+  return Object.is(rounded, -0) ? 0 : rounded;
 };
 
 const parseOwnershipPercent = (rawValue) => {
@@ -4620,9 +4680,9 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     });
     if (hasOutOfRangePercent) return;
 
-    const ownerTotal = ownerEditorRows.reduce(
+    const ownerTotal = roundPercent(ownerEditorRows.reduce(
       (s, r) => s + (r.percent !== "" && !isNaN(Number(r.percent)) ? Number(r.percent) : 0), 0
-    );
+    ));
     const ownerTotalInvalid = Math.abs(ownerTotal - 100) > 0.0001;
     if (ownerTotalInvalid) return;
 
@@ -4633,7 +4693,6 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
         percent: row.percent !== "" ? Number(row.percent) : null,
       }));
 
-      // Use different endpoint based on mode
       if (ownerEditorMode === "edit-existing") {
         // Update existing period: change date and/or owners
         await apiRequest("/api/ownership/update-period", {
@@ -4659,44 +4718,22 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
         });
       }
 
-      // Reload directory data
+      // Reload directory data so the grid/tabular views reflect the change.
       await loadDirectory();
 
-      // Reload the ownership timeline for this entity
-      try {
-        const timelineResp = await apiRequest(`/api/ownership/history/${encodeURIComponent(targetId)}`);
-        setOwnershipTimeline(timelineResp.periods || []);
-
-        // Find and reload the period we just saved/updated
-        const updatedPeriod = timelineResp.periods?.find((p) => p.setId === ownershipSelectedPeriodSetId);
-        if (updatedPeriod) {
-          const refreshedRows = updatedPeriod.owners.map((o) => {
-            const node = getNode(nodeList, o.from);
-            return {
-              nodeId: o.from,
-              name: node?.name ?? o.from,
-              percent: String(o.percent),
-              startDate: "",
-              endDate: "",
-              isNew: false,
-            };
-          });
-          setOwnerEditorRows(refreshedRows);
-          setOwnerEditorOriginal(refreshedRows);
-          setOwnerEditorDateRange({
-            from: updatedPeriod.effectiveFrom,
-            to: updatedPeriod.effectiveTo,
-            isCurrent: !updatedPeriod.effectiveTo,
-          });
-        }
-      } catch (err) {
-        console.error("Failed to reload ownership timeline:", err);
-      }
-
-      // Return to view mode instead of closing
+      // Leave the dialog entirely rather than flipping back to an in-dialog "view" state
+      // and re-fetching/re-rendering a summary here — that re-fetch was a recurring
+      // source of stale-looking data, and kept "Cancel" on screen as the only (and
+      // misleadingly-labeled) way out after changes were already saved.
       setOwnerEditorMode("view");
       setOwnerEditorEffectiveDate("");
       setRemoteStatus("connected");
+      if (prevDialog) {
+        setOpenDialog(prevDialog);
+        setPrevDialog(null);
+      } else {
+        setOpenDialog(null);
+      }
     } catch (err) {
       setRemoteStatus("error");
       setRemoteError(err.message);
@@ -7748,9 +7785,9 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
 
           {openDialog?.type === "edit-owners" && (() => {
             const targetNode = getNode(nodeList, openDialog.targetId);
-            const ownerTotal = ownerEditorRows.reduce(
+            const ownerTotal = roundPercent(ownerEditorRows.reduce(
               (s, r) => s + (r.percent !== "" && !isNaN(Number(r.percent)) ? Number(r.percent) : 0), 0
-            );
+            ));
             const overLimit = ownerTotal > 100;
             const hasOutOfRangePercent = ownerEditorRows.some((r) => {
               if (r.percent === "") return false;
@@ -8006,9 +8043,17 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
 
                         <div className={`owner-editor-total ${overLimit ? "over" : ""}`}>
                           Total:&nbsp;<strong>{ownerTotal}%</strong>
-                          {overLimit && <span className="owner-editor-over-msg"> — exceeds 100%</span>}
+                          {overLimit && (
+                            <span className="owner-editor-over-msg">
+                              {" "}— exceeds 100% by {roundPercent(ownerTotal - 100)}%
+                            </span>
+                          )}
                           {hasOutOfRangePercent && <span className="owner-editor-over-msg"> — each owner percent must be 0-100</span>}
-                          {!overLimit && ownerTotalInvalid && <span className="owner-editor-over-msg"> — must equal 100% to save</span>}
+                          {!overLimit && ownerTotalInvalid && (
+                            <span className="owner-editor-over-msg">
+                              {" "}— must equal 100% to save (add {roundPercent(100 - ownerTotal)}%)
+                            </span>
+                          )}
                         </div>
 
                         <div className="owner-search-section">
