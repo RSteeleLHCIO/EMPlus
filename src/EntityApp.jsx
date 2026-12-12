@@ -1746,7 +1746,9 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
 
   function checkDuplicateName(name) {
     const q = name.trim().toLowerCase();
-    if (!q) { setDupMatches([]); return; }
+    // Skip the duplicate check for very short names — matching casts too wide
+    // a net (e.g. substring/bigram overlap flags unrelated short names).
+    if (q.length < 6) { setDupMatches([]); return; }
     const matches = nodeList
       .filter((n) => {
         const t = (n.name || "").toLowerCase();
