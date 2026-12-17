@@ -2896,7 +2896,10 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     if (!ddEntryDraft.prompt.trim()) return;
     setIsSavingDdEntry(true);
     setDdEntryError("");
-    const validValues = ddEntryDraft.validValuesText
+    // Yes/No fields are stored as a plain boolean — a valid-values list and
+    // "multiple values" flag don't apply (the server also re-enforces this).
+    const isBoolean = ddEntryDraft.dataType === "boolean";
+    const validValues = isBoolean ? [] : ddEntryDraft.validValuesText
       .split("\n")
       .map((v) => v.trim())
       .filter(Boolean);
@@ -2908,10 +2911,10 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       prompt: ddEntryDraft.prompt.trim(),
       dataType: ddEntryDraft.dataType,
       appliesTo: ddEntryDraft.appliesTo,
-      multiValue: ddEntryDraft.multiValue,
+      multiValue: isBoolean ? false : ddEntryDraft.multiValue,
       validValues,
       phoneTypes,
-      showInStats: validValues.length > 0 ? ddEntryDraft.showInStats : false,
+      showInStats: isBoolean ? false : (validValues.length > 0 ? ddEntryDraft.showInStats : false),
     };
     try {
       if (ddEntryId) {
@@ -7936,7 +7939,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                     })}
                   </div>
                 </div>
-                {ddEntryDraft.dataType !== "link" && ddEntryDraft.dataType !== "file" && (
+                {ddEntryDraft.dataType !== "link" && ddEntryDraft.dataType !== "file" && ddEntryDraft.dataType !== "boolean" && (
                   <div className="form-row">
                     <label className="form-label">Multiple values</label>
                     <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -7961,7 +7964,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                       placeholder={"Work\nCell\nHome\nFax"}
                     />
                   </div>
-                ) : ddEntryDraft.dataType !== "link" && ddEntryDraft.dataType !== "file" ? (
+                ) : ddEntryDraft.dataType !== "link" && ddEntryDraft.dataType !== "file" && ddEntryDraft.dataType !== "boolean" ? (
                   <div className="form-row">
                     <label className="form-label">Valid values (one per line — leave blank for free-form input)</label>
                     <textarea
@@ -7974,7 +7977,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                   </div>
                 ) : null}
                 {/* Show in Stats — only available when field has fixed valid values */}
-                {(ddEntryDraft.validValuesText.trim().split("\n").filter(Boolean).length > 0) && (
+                {ddEntryDraft.dataType !== "boolean" && (ddEntryDraft.validValuesText.trim().split("\n").filter(Boolean).length > 0) && (
                   <div className="form-row">
                     <label className="form-label">Show in statistics</label>
                     <div style={{ display: "flex", alignItems: "center", gap: 10 }}>

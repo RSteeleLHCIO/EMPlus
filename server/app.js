@@ -2723,6 +2723,12 @@ app.post("/api/data-dictionary", async (req, res) => {
     if (!VALID_APPLIES_TO.has(appliesTo)) {
       return res.status(400).json({ error: `invalid appliesTo: ${appliesTo}` });
     }
+    // Yes/No fields are stored as a plain boolean — a valid-values list and
+    // "multiple values" flag don't apply, so force them off regardless of input.
+    const isBoolean = dataType === "boolean";
+    const normalizedMultiValue = isBoolean ? false : !!multiValue;
+    const normalizedValidValues = isBoolean ? [] : (Array.isArray(validValues) ? validValues.filter(Boolean) : []);
+    const normalizedShowInStats = isBoolean ? false : !!showInStats;
     const fieldId = `dd:${slugify(prompt.trim())}-${Date.now().toString(36)}`;
     const now = new Date().toISOString();
     const existingFields = await queryDDFields(client);
@@ -2733,10 +2739,10 @@ app.post("/api/data-dictionary", async (req, res) => {
       prompt: prompt.trim(),
       dataType,
       appliesTo: appliesTo || "both",
-      multiValue: !!multiValue,
-      validValues: Array.isArray(validValues) ? validValues.filter(Boolean) : [],
+      multiValue: normalizedMultiValue,
+      validValues: normalizedValidValues,
       phoneTypes: Array.isArray(phoneTypes) ? phoneTypes.filter(Boolean) : [],
-      showInStats: !!showInStats,
+      showInStats: normalizedShowInStats,
       sortOrder: existingFields.length,
       createdAt: now,
       updatedAt: now,
@@ -2781,15 +2787,18 @@ app.put("/api/data-dictionary/:fieldId", async (req, res) => {
         });
       }
     }
+    // Yes/No fields are stored as a plain boolean — a valid-values list and
+    // "multiple values" flag don't apply, so force them off regardless of input.
+    const isBoolean = dataType === "boolean";
     const item = {
       ...existing,
       prompt: prompt.trim(),
       dataType,
       appliesTo: appliesTo || "both",
-      multiValue: !!multiValue,
-      validValues: Array.isArray(validValues) ? validValues.filter(Boolean) : [],
+      multiValue: isBoolean ? false : !!multiValue,
+      validValues: isBoolean ? [] : (Array.isArray(validValues) ? validValues.filter(Boolean) : []),
       phoneTypes: Array.isArray(phoneTypes) ? phoneTypes.filter(Boolean) : [],
-      showInStats: !!showInStats,
+      showInStats: isBoolean ? false : !!showInStats,
       updatedAt: new Date().toISOString(),
     };
     await putDDField(item);
