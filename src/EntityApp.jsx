@@ -3,7 +3,7 @@ import * as XLSX from "xlsx";
 import DOMPurify from "dompurify";
 import { Card, CardContent } from "./components/ui/card";
 import { Button } from "./components/ui/button";
-import { Link, Users, Building2, Plus, Pencil, Trash2, ChevronRight, ChevronDown, ChevronsDown, ChevronsUp, Upload, X, Search, Settings, LogOut, GitFork, LayoutList, Home, Download, BookOpen, User, UserPlus, Loader2, Crosshair, Filter, FileSpreadsheet, Save, FilePlus, Clock, Bold, Italic, Underline, List, ListOrdered, Link2, Eraser, Baseline } from "lucide-react";
+import { Link, Users, Building2, Plus, Pencil, Trash2, ChevronRight, ChevronDown, ChevronsDown, ChevronsUp, Upload, X, Search, Settings, LogOut, GitFork, LayoutList, Home, Download, BookOpen, User, UserPlus, Loader2, Crosshair, Filter, FileSpreadsheet, Save, FilePlus, Clock, Bold, Italic, Underline, List, ListOrdered, Link2, Eraser, Baseline, Palette } from "lucide-react";
 import { generateEntityPdf, generateEntityBook, generateEntityBookInterleaved, estimatePosterPageCount, generateOrgChartPoster } from "./utils/generateEntityPdf";
 import ExportDialog from "./components/ExportDialog";
 import { normalizePhone, formatPhone, normalizeDateInput } from "./utils/helpers";
@@ -377,6 +377,69 @@ const FieldNoteTrigger = ({ hasNote, onOpen, children }) => {
       onTouchCancel={clearLongPress}
     >
       {children}
+    </div>
+  );
+};
+
+// ── Row color picker — opened by clicking a row's color swatch in the tabular
+// grid. Picks are saved immediately (no separate Save step), mirroring the
+// instant-save feel of the field-note popover, but with no draft/edit state of
+// its own since there's nothing to type. ──────────────────────────────────────
+const RowColorPicker = ({ value, pos, onPick, onClear, onClose }) => {
+  const ref = useRef(null);
+  const [placement, setPlacement] = useState(null);
+
+  useEffect(() => {
+    const handler = (e) => { if (ref.current && !ref.current.contains(e.target)) onClose(); };
+    const onKey = (e) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("mousedown", handler, true);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("mousedown", handler, true);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [onClose]);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const margin = 8;
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+    const top = Math.max(margin, Math.min(pos.top, vh - margin - el.offsetHeight));
+    const left = Math.max(margin, Math.min(pos.left, vw - margin - el.offsetWidth));
+    setPlacement((prev) => (prev && prev.top === top && prev.left === left ? prev : { top, left }));
+  }, [pos.top, pos.left]);
+
+  return (
+    <div
+      ref={ref}
+      className="row-color-picker"
+      style={{
+        position: "fixed",
+        top: placement ? placement.top : pos.top,
+        left: placement ? placement.left : pos.left,
+        visibility: placement ? "visible" : "hidden",
+        zIndex: 9999,
+      }}
+      onClick={(e) => e.stopPropagation()}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <div className="row-color-picker-grid">
+        {ROW_COLOR_PALETTE.map((c) => (
+          <button
+            key={c.key}
+            type="button"
+            className={`row-color-swatch row-color-swatch--${c.key}${value === c.key ? " row-color-swatch--selected" : ""}`}
+            title={c.label}
+            aria-label={c.label}
+            onClick={() => { onPick(c.key); onClose(); }}
+          />
+        ))}
+      </div>
+      <button type="button" className="row-color-picker-clear" onClick={() => { onClear(); onClose(); }}>
+        No color
+      </button>
     </div>
   );
 };
@@ -1195,6 +1258,20 @@ const ORG_V_SEG = 20;        // px — height of each vertical connector segment
 const ORG_LINE_COLOR = '#d1d5db';
 const DEFAULT_TABULAR_VIEW_ID = "__default__";
 const DEFAULT_OWNERSHIP_TABULAR_VIEW_ID = "__default_ownership__";
+// Curated row-highlight palette — a view's `rowColors` map associates one of
+// these keys with an entity/person id, so the stored value is a portable
+// palette key rather than an arbitrary hex color (fixed set, no custom picker).
+const ROW_COLOR_PALETTE = [
+  { key: "rose", label: "Rose" },
+  { key: "orange", label: "Orange" },
+  { key: "yellow", label: "Yellow" },
+  { key: "green", label: "Green" },
+  { key: "teal", label: "Teal" },
+  { key: "blue", label: "Blue" },
+  { key: "purple", label: "Purple" },
+  { key: "gray", label: "Gray" },
+];
+const ROW_COLOR_KEYS = new Set(ROW_COLOR_PALETTE.map((c) => c.key));
 const TABULAR_PREFS_STORAGE_KEY = "tabularPrefs";
 // Tabular grid autosave: text cells save after a typing pause; dropdowns save right after a pick.
 const TABLE_TEXT_AUTOSAVE_MS = 1000;
@@ -2308,6 +2385,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     [fieldNotesMap]
   );
   const [fieldNotePopover, setFieldNotePopover] = useState(null); // { nodeId, fieldKey, label, pos }
+  const [rowColorPicker, setRowColorPicker] = useState(null); // { nodeId, value, pos }
 
   const emptyDdDraft = { prompt: "", dataType: "string", appliesTo: ["entity", "person"], multiValue: false, validValuesText: "", phoneTypesText: "", showInStats: false };
   const [ddEntryDraft, setDdEntryDraft] = useState(emptyDdDraft);
@@ -2527,9 +2605,18 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     // drafts about to be saved pass through — so no unsafe HTML can reach the
     // DOM regardless of how it got into the stored record.
     const note = sanitizeNoteHtml(view.note);
+    // Row highlight colors: map of nodeId -> curated palette key. Unknown keys
+    // are dropped rather than rejecting the whole view, same spirit as the
+    // field-level filters above.
+    const rowColors = {};
+    if (view.rowColors && typeof view.rowColors === "object") {
+      for (const [nodeId, colorKey] of Object.entries(view.rowColors)) {
+        if (nodeId && ROW_COLOR_KEYS.has(colorKey)) rowColors[nodeId] = colorKey;
+      }
+    }
     return {
       id, name, nodeKind: view.nodeKind || null, columnOrder: visibleOrder, sort, filters, columnWidths,
-      authorities, note,
+      authorities, note, rowColors,
       myAuthority: view.myAuthority || undefined,
     };
   }, []);
@@ -3949,6 +4036,11 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       columnWidths: { ...(activeTabularView.columnWidths || {}) },
       authorities: activeTabularView.authorities ? activeTabularView.authorities.map((e) => ({ ...e })) : undefined,
       note: activeTabularView.note || "",
+      // Carried through untouched — this dialog has no row-color UI of its own,
+      // so without this the draft would omit rowColors entirely and saving
+      // would wipe out every row color on the view (sanitizeTabularView treats
+      // a missing map as "clear it", not "leave it alone").
+      rowColors: { ...(activeTabularView.rowColors || {}) },
     };
     setTabularViewDraft(baselineDraft);
     setTabularDraftFilterKey(null);
@@ -4152,6 +4244,27 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       setTabularViews((prev) => prev.map((v) => (v.id === saved.id ? saved : v)));
     });
   }, [activeTabularView, canEditActiveTabularView, saveSharedTabularView, sanitizeTabularView, selectedTabularViewId, tabularFilters, tabularSort]);
+
+  // Sets (or clears, when colorKey is null) a single row's highlight color on
+  // the active shared view. Fires immediately from the grid's swatch picker —
+  // there's no draft/dialog step, matching the instant-save feel of inline
+  // tabular-cell edits.
+  const saveRowColor = useCallback((nodeId, colorKey) => {
+    if (!canEditActiveTabularView) return;
+    const nextRowColors = { ...(activeTabularView.rowColors || {}) };
+    if (colorKey) nextRowColors[nodeId] = colorKey;
+    else delete nextRowColors[nodeId];
+    const draft = sanitizeTabularView({
+      ...activeTabularView,
+      id: selectedTabularViewId,
+      rowColors: nextRowColors,
+    });
+    if (!draft) return;
+    saveSharedTabularView(draft).then((saved) => {
+      if (!saved) return;
+      setTabularViews((prev) => prev.map((v) => (v.id === saved.id ? saved : v)));
+    });
+  }, [activeTabularView, canEditActiveTabularView, saveSharedTabularView, sanitizeTabularView, selectedTabularViewId]);
 
   const openTabularSaveAsNewFromLive = useCallback(() => {
     setTabularViewDraft({
@@ -7670,6 +7783,9 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                             const isSaving = tableSavingKeys.has(row.key);
                             const isDirty = pendingTableKeys.has(row.key);
                             const rowError = tableRowErrors[row.key];
+                            // Row highlight color: a palette key stored on the active shared view,
+                            // keyed by nodeId. Never applies to unsaved new rows (no node id yet).
+                            const rowColorKey = !row.isNew && rowNode?.id ? activeTabularView.rowColors?.[rowNode.id] : null;
                             return (
                               <tr key={row.key} className={rowError ? "tabular-row-error" : undefined}>
                                 {visibleTabularColumns.map((column, colIdx) => {
@@ -7721,13 +7837,36 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                                           >
                                             <Pencil size={14} />
                                           </button>
+                                          {(canEditActiveTabularView || rowColorKey) && (
+                                            <button
+                                              className={`row-color-swatch-btn${rowColorKey ? ` row-color-swatch-btn--${rowColorKey}` : ""}`}
+                                              type="button"
+                                              title={rowColorKey ? "Change row color" : "Set row color"}
+                                              aria-label={rowColorKey ? "Change row color" : "Set row color"}
+                                              disabled={!canEditActiveTabularView}
+                                              onClick={(e) => {
+                                                const r = e.currentTarget.getBoundingClientRect();
+                                                setRowColorPicker({
+                                                  nodeId: rowNode.id,
+                                                  value: rowColorKey || null,
+                                                  pos: { top: r.bottom + 4, left: r.left },
+                                                });
+                                              }}
+                                            >
+                                              <Palette size={12} />
+                                            </button>
+                                          )}
                                           {nextCell.props.children}
                                         </div>
                                       ),
                                     });
                                   }
 
-                                  const extraClass = `${colIdx === 0 ? "tabular-col-frozen" : ""}${colIdx === 0 && isDirty ? " tabular-col-dirty" : ""}`.trim();
+                                  const extraClass = [
+                                    colIdx === 0 ? "tabular-col-frozen" : "",
+                                    colIdx === 0 && isDirty ? "tabular-col-dirty" : "",
+                                    rowColorKey ? `tabular-row-color--${rowColorKey}` : "",
+                                  ].filter(Boolean).join(" ");
                                   if (!extraClass) return nextCell;
                                   return React.cloneElement(nextCell, {
                                     className: `${nextCell.props.className || ""} ${extraClass}`.trim(),
@@ -11250,6 +11389,16 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
           onSave={(html) => saveFieldNote(fieldNotePopover.nodeId, fieldNotePopover.fieldKey, html)}
           onClear={() => clearFieldNote(fieldNotePopover.nodeId, fieldNotePopover.fieldKey)}
           onClose={() => setFieldNotePopover(null)}
+        />
+      )}
+
+      {rowColorPicker && (
+        <RowColorPicker
+          value={rowColorPicker.value}
+          pos={rowColorPicker.pos}
+          onPick={(colorKey) => saveRowColor(rowColorPicker.nodeId, colorKey)}
+          onClear={() => saveRowColor(rowColorPicker.nodeId, null)}
+          onClose={() => setRowColorPicker(null)}
         />
       )}
     </div>

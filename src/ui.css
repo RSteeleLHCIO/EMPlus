@@ -1655,6 +1655,113 @@ td .field-note-area {
     flex-shrink: 0;
 }
 
+/* ── Per-row highlight colors (entity/person x tabular view) ──────────────
+   Palette keys and shades below are deliberately distinct from the amber
+   tones used for field notes (#fef3c7) and the dirty-row tint (#fffbeb), so
+   the three cues never get confused. Background-only rules at the <td>
+   level naturally stay out from under opaque `.form-input`/`.form-select`/
+   `.tabular-cell-input` controls (which set their own #fff background), so
+   the color fills "the row minus its controls" with no extra selectors. */
+.tabular-table td.tabular-row-color--rose { background-color: #fecdd3; }
+.tabular-table td.tabular-row-color--orange { background-color: #fed7aa; }
+.tabular-table td.tabular-row-color--yellow { background-color: #fef08a; }
+.tabular-table td.tabular-row-color--green { background-color: #bbf7d0; }
+.tabular-table td.tabular-row-color--teal { background-color: #99f6e4; }
+.tabular-table td.tabular-row-color--blue { background-color: #bfdbfe; }
+.tabular-table td.tabular-row-color--purple { background-color: #e9d5ff; }
+.tabular-table td.tabular-row-color--gray { background-color: #e5e7eb; }
+
+/* Trigger/indicator icon in the row gutter, next to the pencil-edit button. */
+.row-color-swatch-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+    padding: 0;
+    border-radius: 999px;
+    border: 1.5px dashed #94a3b8;
+    background: none;
+    color: #94a3b8;
+    cursor: pointer;
+    transition: border-color 0.12s ease, color 0.12s ease, background-color 0.12s ease;
+}
+.row-color-swatch-btn:hover:not(:disabled) {
+    border-color: #64748b;
+    color: #64748b;
+}
+.row-color-swatch-btn:disabled {
+    cursor: not-allowed;
+}
+.row-color-swatch-btn--rose { border-style: solid; border-color: #fda4af; background-color: #fecdd3; color: transparent; }
+.row-color-swatch-btn--orange { border-style: solid; border-color: #fdba74; background-color: #fed7aa; color: transparent; }
+.row-color-swatch-btn--yellow { border-style: solid; border-color: #fde047; background-color: #fef08a; color: transparent; }
+.row-color-swatch-btn--green { border-style: solid; border-color: #86efac; background-color: #bbf7d0; color: transparent; }
+.row-color-swatch-btn--teal { border-style: solid; border-color: #5eead4; background-color: #99f6e4; color: transparent; }
+.row-color-swatch-btn--blue { border-style: solid; border-color: #93c5fd; background-color: #bfdbfe; color: transparent; }
+.row-color-swatch-btn--purple { border-style: solid; border-color: #d8b4fe; background-color: #e9d5ff; color: transparent; }
+.row-color-swatch-btn--gray { border-style: solid; border-color: #d1d5db; background-color: #e5e7eb; color: transparent; }
+
+/* Popover with the curated swatch grid + "No color" clear action. */
+.row-color-picker {
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 148px;
+}
+.row-color-picker-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+}
+.row-color-swatch {
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    border: 2px solid transparent;
+    cursor: pointer;
+    padding: 0;
+}
+.row-color-swatch--selected {
+    border-color: #0f172a;
+}
+.row-color-swatch--rose { background-color: #fecdd3; border-color: #fda4af; }
+.row-color-swatch--orange { background-color: #fed7aa; border-color: #fdba74; }
+.row-color-swatch--yellow { background-color: #fef08a; border-color: #fde047; }
+.row-color-swatch--green { background-color: #bbf7d0; border-color: #86efac; }
+.row-color-swatch--teal { background-color: #99f6e4; border-color: #5eead4; }
+.row-color-swatch--blue { background-color: #bfdbfe; border-color: #93c5fd; }
+.row-color-swatch--purple { background-color: #e9d5ff; border-color: #d8b4fe; }
+.row-color-swatch--gray { background-color: #e5e7eb; border-color: #d1d5db; }
+.row-color-swatch--rose.row-color-swatch--selected,
+.row-color-swatch--orange.row-color-swatch--selected,
+.row-color-swatch--yellow.row-color-swatch--selected,
+.row-color-swatch--green.row-color-swatch--selected,
+.row-color-swatch--teal.row-color-swatch--selected,
+.row-color-swatch--blue.row-color-swatch--selected,
+.row-color-swatch--purple.row-color-swatch--selected,
+.row-color-swatch--gray.row-color-swatch--selected {
+    border-color: #0f172a;
+}
+.row-color-picker-clear {
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    background: #f8fafc;
+    color: #334155;
+    font-size: 12px;
+    padding: 5px 8px;
+    cursor: pointer;
+}
+.row-color-picker-clear:hover {
+    background: #f1f5f9;
+}
+
 /* ── Column width override input in view editor rows ─────────────────── */
 .tabular-col-checkbox {
     flex-shrink: 0;

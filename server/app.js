@@ -1178,6 +1178,24 @@ const sanitizeViewAuthorities = (list) => {
   return clean;
 };
 
+// Curated row-highlight palette (see ROW_COLOR_PALETTE in EntityApp.jsx) — a
+// view's `rowColors` map associates one of these keys with a nodeId, so the
+// stored value is always a portable palette key, never an arbitrary color.
+const ROW_COLOR_KEYS = new Set(["rose", "orange", "yellow", "green", "teal", "blue", "purple", "gray"]);
+
+// Validates a client-supplied rowColors map, silently dropping any entries with
+// an unrecognized key or an invalid palette value, rather than rejecting the
+// whole request over a single stray/stale entry.
+const sanitizeRowColors = (map) => {
+  if (!map || typeof map !== "object" || Array.isArray(map)) return null;
+  const clean = {};
+  for (const [nodeId, colorKey] of Object.entries(map)) {
+    if (!nodeId || typeof colorKey !== "string" || !ROW_COLOR_KEYS.has(colorKey)) continue;
+    clean[nodeId] = colorKey;
+  }
+  return clean;
+};
+
 // POST /api/admin/impersonate — issue a user-scoped token for an admin to test
 // another account in the same client. The token retains the initiating admin ID.
 app.post("/api/admin/impersonate", requireAdmin, async (req, res) => {
@@ -3053,7 +3071,7 @@ app.put("/api/tabular-views/:viewId", async (req, res) => {
     const { viewId } = req.params;
     const me = await getUser(req.auth.loginId);
     const role = me?.role || "user";
-    const { name, nodeKind, columnOrder, columnWidths, sort, filters, authorities, note } = req.body || {};
+    const { name, nodeKind, columnOrder, columnWidths, sort, filters, authorities, note, rowColors } = req.body || {};
     if (!name || !String(name).trim()) {
       return res.status(400).json({ error: "name is required" });
     }
@@ -3099,6 +3117,10 @@ app.put("/api/tabular-views/:viewId", async (req, res) => {
       // the sole renderer of this content, and it runs every view (on load *and*
       // before every save) through DOMPurify — that's the authoritative sanitizer.
       note: typeof note === "string" ? note.slice(0, 20000) : (existing?.note || ""),
+      // Per-row highlight colors (entity/person id -> curated palette key). Falls
+      // back to the existing map when omitted, same as `note` above, so quick
+      // single-row color changes (which only send this field) never clobber it.
+      rowColors: rowColors !== undefined ? (sanitizeRowColors(rowColors) || existing?.rowColors || {}) : (existing?.rowColors || {}),
       createdBy: existing?.createdBy || req.auth.loginId,
       createdAt: existing?.createdAt || now,
       updatedAt: now,
