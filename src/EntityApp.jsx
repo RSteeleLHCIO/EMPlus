@@ -99,6 +99,18 @@ const sanitizeNoteHtml = (html) => {
   return clean.slice(0, NOTE_MAX_LENGTH);
 };
 
+// Strips a sanitized note's HTML down to plain text, turning block-level tags
+// into line breaks — used where rich text can't be rendered, such as a cell
+// note/comment in an exported spreadsheet.
+const noteHtmlToPlainText = (html) => {
+  if (!html || typeof html !== "string") return "";
+  const container = document.createElement("div");
+  container.innerHTML = html;
+  container.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
+  container.querySelectorAll("p, div, li").forEach((el) => el.append("\n"));
+  return (container.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+};
+
 // ── Rich text editor — used to edit a tabular view's note ─────────────────
 // A small contentEditable-based editor (no external WYSIWYG dependency). The
 // editable div's innerHTML is only synced from `value` when it changes
@@ -1272,6 +1284,18 @@ const ROW_COLOR_PALETTE = [
   { key: "gray", label: "Gray" },
 ];
 const ROW_COLOR_KEYS = new Set(ROW_COLOR_PALETTE.map((c) => c.key));
+// Hex fills mirrored from the `.tabular-row-color--*` rules in ui.css, so the
+// "Formatted" XLSX export can reproduce the same row shading as cell fills.
+const ROW_COLOR_HEX = {
+  rose: "FECDD3",
+  orange: "FED7AA",
+  yellow: "FEF08A",
+  green: "BBF7D0",
+  teal: "99F6E4",
+  blue: "BFDBFE",
+  purple: "E9D5FF",
+  gray: "E5E7EB",
+};
 const TABULAR_PREFS_STORAGE_KEY = "tabularPrefs";
 // Tabular grid autosave: text cells save after a typing pause; dropdowns save right after a pick.
 const TABLE_TEXT_AUTOSAVE_MS = 1000;
@@ -2399,6 +2423,11 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
   );
   const [fieldNotePopover, setFieldNotePopover] = useState(null); // { nodeId, fieldKey, label, pos }
   const [rowColorPicker, setRowColorPicker] = useState(null); // { nodeId, value, pos }
+
+  // ── Tabular export options (Formatted vs. Unformatted) ──────────────────
+  const [tabularExportDialogOpen, setTabularExportDialogOpen] = useState(false);
+  const [tabularExportFormat, setTabularExportFormat] = useState("unformatted");
+  const [tabularExportBusy, setTabularExportBusy] = useState(false);
 
   const emptyDdDraft = { prompt: "", dataType: "string", appliesTo: ["entity", "person"], multiValue: false, validValuesText: "", phoneTypesText: "", showInStats: false };
   const [ddEntryDraft, setDdEntryDraft] = useState(emptyDdDraft);
@@ -4765,7 +4794,11 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     Object.values(ownershipTabularFilters).filter((f) => !isFilterEmpty(f)).length,
     [ownershipTabularFilters]);
 
-  const exportActiveTabularViewToExcel = useCallback(() => {
+  // `format` is "unformatted" (plain data, current behavior) or "formatted"
+  // (also reproduces row highlight colors and any field notes, as cell fills
+  // and cell notes respectively) — chosen by the user in the export-options
+  // dialog just before this runs.
+  const exportActiveTabularViewToExcel = useCallback(async (format = "unformatted") => {
     const isOwnershipView = tabularSubMode === "ownerships";
     const viewName = isOwnershipView
       ? (activeOwnershipTabularView.name || "Ownerships")
@@ -4773,6 +4806,11 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     const visibleColumns = isOwnershipView ? visibleOwnershipTabularColumns : visibleTabularColumns;
     const rows = isOwnershipView ? filteredSortedOwnershipTableRows : filteredSortedTableRows;
     const headers = visibleColumns.map((column) => column.label);
+    const rowNodes = rows.map((row) => (
+      isOwnershipView
+        ? null
+        : (row.isNew ? row.node : (tableDrafts[row.key] || row.node))
+    ));
     const dataRows = rows.map((row) => {
       const values = visibleColumns.map((column) => {
         const raw = isOwnershipView
@@ -4786,26 +4824,65 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       return values;
     });
 
-    const worksheet = XLSX.utils.aoa_to_sheet([headers, ...dataRows]);
-    worksheet["!cols"] = headers.map((header, idx) => {
-      const maxLen = Math.max(
-        String(header || "").length,
-        ...dataRows.map((row) => String(row[idx] || "").length),
-      );
-      return { wch: Math.min(Math.max(maxLen + 2, 10), 60) };
-    });
-
-    const workbook = XLSX.utils.book_new();
     const sheetName = String(viewName || "Tabular View").slice(0, 31);
-    XLSX.utils.book_append_sheet(workbook, worksheet, sheetName);
     const exportClientName = clientDisplayName || toSentenceCase(clientId) || "export";
     const safeFileName = `${exportClientName}-${tabularSubMode}-${viewName}`
       .replace(/[^\w\s.-]/g, "")
       .replace(/\s+/g, "_")
       .replace(/_+/g, "_")
       .replace(/^_+|_+$/g, "") || "tabular-view";
-    XLSX.writeFile(workbook, `${safeFileName}.xlsx`);
-  }, [activeOwnershipTabularView.name, activeTabularView.name, clientDisplayName, clientId, filteredSortedOwnershipTableRows, filteredSortedTableRows, nodeList, ownershipTableDrafts, relList, tableDrafts, tabularSubMode, visibleOwnershipTabularColumns, visibleTabularColumns]);
+
+    const isFormatted = format === "formatted";
+
+    // Both options go through exceljs (already a dependency, loaded on demand)
+    // rather than the plain "xlsx" writer, since the community "xlsx" package
+    // can't write pane/freeze info, cell fills, or cell notes.
+    const ExcelJS = (await import("exceljs")).default;
+    const workbook = new ExcelJS.Workbook();
+    const worksheet = workbook.addWorksheet(sheetName);
+    worksheet.views = [{ state: "frozen", ySplit: 1 }];
+    worksheet.addRow(headers);
+    if (isFormatted) worksheet.getRow(1).font = { bold: true };
+
+    rows.forEach((row, rowIdx) => {
+      const excelRow = worksheet.addRow(dataRows[rowIdx]);
+      if (!isFormatted) return;
+      const rowNode = rowNodes[rowIdx];
+      const rowColorKey = !isOwnershipView && !row.isNew && rowNode?.id ? activeTabularView.rowColors?.[rowNode.id] : null;
+      const fillHex = rowColorKey ? ROW_COLOR_HEX[rowColorKey] : null;
+      if (fillHex) {
+        excelRow.eachCell({ includeEmpty: true }, (cell) => {
+          cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: `FF${fillHex}` } };
+        });
+      }
+      if (!isOwnershipView && !row.isNew && rowNode?.id) {
+        visibleColumns.forEach((column, colIdx) => {
+          const noteFieldKey = column.field ? column.field.fieldId : column.key;
+          const plainNote = noteHtmlToPlainText(getFieldNoteFor(rowNode.id, noteFieldKey));
+          if (plainNote) excelRow.getCell(colIdx + 1).note = plainNote;
+        });
+      }
+    });
+
+    worksheet.columns.forEach((col, idx) => {
+      const maxLen = Math.max(
+        String(headers[idx] || "").length,
+        ...dataRows.map((row) => String(row[idx] || "").length),
+      );
+      col.width = Math.min(Math.max(maxLen + 2, 10), 60);
+    });
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${safeFileName}.xlsx`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, [activeOwnershipTabularView.name, activeTabularView, clientDisplayName, clientId, filteredSortedOwnershipTableRows, filteredSortedTableRows, getFieldNoteFor, nodeList, ownershipTableDrafts, relList, tableDrafts, tabularSubMode, visibleOwnershipTabularColumns, visibleTabularColumns]);
 
   // ── Column width computation ───────────────────────────────────────────────
   // Priority: 1) column.width (hand-set), 2) max data content width, 3) never > 40% of screen
@@ -7217,6 +7294,64 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
           </DialogContent>
         </Dialog>
 
+        <Dialog open={tabularExportDialogOpen} onOpenChange={() => { if (!tabularExportBusy) setTabularExportDialogOpen(false); }}>
+          <DialogContent style={{ width: 420, maxWidth: "none" }}>
+            <DialogHeader>
+              <DialogTitle>Export Options</DialogTitle>
+            </DialogHeader>
+            <div style={{ display: "grid", gap: 10 }}>
+              <label style={{ display: "flex", alignItems: "flex-start", gap: 8, cursor: "pointer", fontSize: 14 }}>
+                <input
+                  type="radio"
+                  name="tabular-export-format"
+                  value="unformatted"
+                  checked={tabularExportFormat === "unformatted"}
+                  onChange={() => setTabularExportFormat("unformatted")}
+                  style={{ marginTop: 3 }}
+                />
+                <span>
+                  <div style={{ fontWeight: 600 }}>Unformatted</div>
+                  <div style={{ color: "#6b7280", fontSize: 12.5 }}>Plain data only — no row colors or notes.</div>
+                </span>
+              </label>
+              <label style={{ display: "flex", alignItems: "flex-start", gap: 8, cursor: "pointer", fontSize: 14 }}>
+                <input
+                  type="radio"
+                  name="tabular-export-format"
+                  value="formatted"
+                  checked={tabularExportFormat === "formatted"}
+                  onChange={() => setTabularExportFormat("formatted")}
+                  style={{ marginTop: 3 }}
+                />
+                <span>
+                  <div style={{ fontWeight: 600 }}>Formatted</div>
+                  <div style={{ color: "#6b7280", fontSize: 12.5 }}>Includes row highlight colors and attaches any field notes to their cells.</div>
+                </span>
+              </label>
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setTabularExportDialogOpen(false)} disabled={tabularExportBusy}>
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                disabled={tabularExportBusy}
+                onClick={async () => {
+                  setTabularExportBusy(true);
+                  try {
+                    await exportActiveTabularViewToExcel(tabularExportFormat);
+                    setTabularExportDialogOpen(false);
+                  } finally {
+                    setTabularExportBusy(false);
+                  }
+                }}
+              >
+                {tabularExportBusy ? <><Loader2 size={14} className="animate-spin" style={{ marginRight: 6 }} />Exporting…</> : "Export"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
         {remoteStatus === "error" && (
           <div style={{ textAlign: "center", color: "#dc2626", marginBottom: 12 }}>
             {remoteError || "Unable to load directory"}
@@ -7768,7 +7903,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                     <Button
                       type="button"
                       variant="outline"
-                      onClick={exportActiveTabularViewToExcel}
+                      onClick={() => { setTabularExportFormat("unformatted"); setTabularExportDialogOpen(true); }}
                       disabled={tabularSubMode === "entities" || tabularSubMode === "persons"
                         ? filteredSortedTableRows.length === 0
                         : filteredSortedOwnershipTableRows.length === 0}
