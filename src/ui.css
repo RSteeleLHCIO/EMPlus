@@ -842,6 +842,34 @@ input[type="text"] {
 .tabular-th--sorted.tabular-th--filtered {
     background: #ecfdf5;
 }
+/* Drag handle at the right margin of each header cell — resizes the column and
+   persists the width on the active shared view (mouseup), or resets it back to
+   auto on double-click. Sits on top of the sticky header (th's own position:
+   sticky already provides the positioning context for it). */
+.tabular-col-resize-handle {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 8px;
+    cursor: col-resize;
+    z-index: 2;
+    touch-action: none;
+}
+.tabular-col-resize-handle::after {
+    content: '';
+    position: absolute;
+    top: 4px;
+    bottom: 4px;
+    right: 3px;
+    width: 2px;
+    border-radius: 2px;
+    background: transparent;
+}
+.tabular-col-resize-handle:hover::after,
+.tabular-col-resize-handle--active::after {
+    background: #2563eb;
+}
 .tabular-sort-icon {
     font-size: 11px;
     color: #2563eb;
@@ -997,6 +1025,14 @@ input[type="text"] {
     display: flex;
     align-items: center;
     gap: 8px;
+    min-width: 0;
+}
+
+/* The field-note wrapper around the Name input is a flex item here; without
+   an explicit flex-grow it sizes to its content instead of filling the
+   remaining row width, so the input stops tracking the column width. */
+.tabular-actions-anchor-box .field-note-area {
+    flex: 1 1 auto;
     min-width: 0;
 }
 
@@ -1273,12 +1309,21 @@ input[type="text"] {
     gap: 12px;
 }
 
+/* Each is a self-contained block: a static title/hint above a scrollable
+   .tabular-view-columns box below it, so the title never scrolls out of view
+   and the two lists (reorderable "In View" vs. checkbox-only "Available
+   Fields") never share a scroll region or drag/drop event stream. */
+.tabular-view-list-section {
+    display: flex;
+    flex-direction: column;
+}
+
 .tabular-view-columns {
     border: 1px solid #e2e8f0;
     border-radius: 8px;
     overflow-x: auto;
     overflow-y: auto;
-    max-height: 360px;
+    max-height: 220px;
 }
 
 .tabular-view-column-row {
@@ -1304,6 +1349,25 @@ input[type="text"] {
 }
 
 .tabular-view-column-row.tabular-drag-over {
+    border: 1.5px dashed #2563eb;
+    background: #eff6ff;
+}
+
+/* Oversized "send to top/bottom" drop targets bookending the "In View" list —
+   so a drop doesn't need pixel-precise aim at the first/last row's edge, and
+   "move to top" never depends on the list auto-scrolling first. Height grows
+   (rather than just recoloring) while a drag hovers over it, giving a clear
+   insertion-point indicator. */
+.tabular-view-drop-zone {
+    box-sizing: border-box;
+    height: 6px;
+    margin: 0 6px;
+    border-radius: 6px;
+    transition: height 0.12s ease, background-color 0.12s ease;
+}
+
+.tabular-view-drop-zone.tabular-drag-over {
+    height: 22px;
     border: 1.5px dashed #2563eb;
     background: #eff6ff;
 }
@@ -1582,6 +1646,14 @@ input.tabular-meta-select[type="date"] {
 .field-note-area--has-note .tabular-cell-input {
     background-color: #fef3c7;
     border-color: #fcd34d;
+}
+/* View-only cells (e.g. the Ownership Records cell, which opens a dialog rather
+   than offering an in-place input/select) have no inner control to tint, so the
+   note area itself — already stretched to fill the cell via `td .field-note-area`
+   below — is tinted instead. */
+.tabular-table td.tabular-cell-clickable .field-note-area--has-note {
+    background-color: #fef3c7;
+    border-radius: 6px;
 }
 td .field-note-area {
     display: block;

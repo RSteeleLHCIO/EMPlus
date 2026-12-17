@@ -2156,9 +2156,22 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
   const [tabularViewNameError, setTabularViewNameError] = useState("");
   const [tabularDragKey, setTabularDragKey] = useState(null);
   const [tabularDragOverKey, setTabularDragOverKey] = useState(null);
+  // "In View" list box (Customize View dialog) — scoped so drag auto-scroll and
+  // top/bottom drop zones only ever consider this list, never the separate
+  // "Available Fields" list box below it.
+  const tabularInViewListRef = useRef(null);
+  const tabularInViewAutoScrollDirRef = useRef(0);
   const [tabularDraftFilterKey, setTabularDraftFilterKey] = useState(null);
   const [tabularDraftFilterPopoverPos, setTabularDraftFilterPopoverPos] = useState({ top: 0, left: 0 });
   const [tabularWidthDragState, setTabularWidthDragState] = useState(null);
+  // Live, in-grid column-resize drag (the little handle at the right edge of each
+  // header cell) — distinct from tabularWidthDragState, which only drives the
+  // Customize View dialog's column-width bars. { key, startX, startWidth } is set
+  // once on mousedown and left unchanged through the drag; tabularHeaderResizeWidth
+  // is the per-pixel live value so tabularColumnWidths can preview it without
+  // persisting (and without a network call) on every mousemove.
+  const [tabularHeaderResizeState, setTabularHeaderResizeState] = useState(null);
+  const [tabularHeaderResizeWidth, setTabularHeaderResizeWidth] = useState(null);
   const [tabularSaveAsNewOpen, setTabularSaveAsNewOpen] = useState(false);
   const [tabularSaveAsNewName, setTabularSaveAsNewName] = useState("");
   const [tabularSaveAsNewError, setTabularSaveAsNewError] = useState("");
@@ -4266,6 +4279,27 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     });
   }, [activeTabularView, canEditActiveTabularView, saveSharedTabularView, sanitizeTabularView, selectedTabularViewId]);
 
+  // Sets (or, when width is null, clears back to auto) a single column's width
+  // on the active shared view. Fires once per drag of the in-grid header resize
+  // handle (on mouseup) — not per pixel — matching the instant-save feel of
+  // saveRowColor above.
+  const saveColumnWidth = useCallback((key, width) => {
+    if (!canEditActiveTabularView) return;
+    const nextColumnWidths = { ...(activeTabularView.columnWidths || {}) };
+    if (width > 0) nextColumnWidths[key] = width;
+    else delete nextColumnWidths[key];
+    const draft = sanitizeTabularView({
+      ...activeTabularView,
+      id: selectedTabularViewId,
+      columnWidths: nextColumnWidths,
+    });
+    if (!draft) return;
+    saveSharedTabularView(draft).then((saved) => {
+      if (!saved) return;
+      setTabularViews((prev) => prev.map((v) => (v.id === saved.id ? saved : v)));
+    });
+  }, [activeTabularView, canEditActiveTabularView, saveSharedTabularView, sanitizeTabularView, selectedTabularViewId]);
+
   const openTabularSaveAsNewFromLive = useCallback(() => {
     setTabularViewDraft({
       ...activeTabularView,
@@ -4567,6 +4601,73 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     };
   }, [tabularWidthDragState]);
 
+  // Live in-grid header resize drag — updates tabularHeaderResizeWidth on every
+  // mousemove (cheap, local only) so the column tracks the cursor, then persists
+  // once via saveColumnWidth on mouseup. tabularHeaderResizeState's identity is
+  // only set on mousedown/cleared on mouseup, so this effect doesn't re-subscribe
+  // its listeners on every pixel of movement.
+  useEffect(() => {
+    if (!tabularHeaderResizeState) return;
+    const { key, startX, startWidth } = tabularHeaderResizeState;
+    const onMove = (e) => {
+      const dx = e.clientX - startX;
+      setTabularHeaderResizeWidth(Math.max(60, Math.round(startWidth + dx)));
+    };
+    const onUp = () => {
+      setTabularHeaderResizeWidth((liveWidth) => {
+        // Skip the save entirely on a plain click (no movement) — this also
+        // keeps a double-click's two no-op mousedown/mouseup pairs from racing
+        // against its own reset-to-auto save below.
+        const finalWidth = liveWidth ?? startWidth;
+        if (finalWidth !== startWidth) saveColumnWidth(key, finalWidth);
+        return null;
+      });
+      setTabularHeaderResizeState(null);
+    };
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+    return () => {
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+    };
+  }, [tabularHeaderResizeState, saveColumnWidth]);
+
+  // Drag auto-scroll for the "In View" list box in the Customize View dialog —
+  // deliberately independent of each browser's own (inconsistent) native
+  // drag-and-drop auto-scroll for nested scrollable elements. While a row is
+  // being dragged, onDragOver below computes how close the cursor is to the
+  // box's top/bottom edge and stores a direction (-1/0/1) in a ref (not state,
+  // so it doesn't re-render on every mousemove); this effect polls that ref on
+  // an interval and nudges scrollTop while the drag is active.
+  useEffect(() => {
+    if (!tabularDragKey) {
+      tabularInViewAutoScrollDirRef.current = 0;
+      return undefined;
+    }
+    const id = setInterval(() => {
+      const dir = tabularInViewAutoScrollDirRef.current;
+      const el = tabularInViewListRef.current;
+      if (!dir || !el) return;
+      el.scrollTop += dir * 14;
+    }, 16);
+    return () => clearInterval(id);
+  }, [tabularDragKey]);
+
+  const TABULAR_IN_VIEW_AUTOSCROLL_EDGE_PX = 36;
+  const handleTabularInViewListDragOver = useCallback((e) => {
+    const el = tabularInViewListRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const y = e.clientY;
+    if (y - rect.top < TABULAR_IN_VIEW_AUTOSCROLL_EDGE_PX) {
+      tabularInViewAutoScrollDirRef.current = -1;
+    } else if (rect.bottom - y < TABULAR_IN_VIEW_AUTOSCROLL_EDGE_PX) {
+      tabularInViewAutoScrollDirRef.current = 1;
+    } else {
+      tabularInViewAutoScrollDirRef.current = 0;
+    }
+  }, []);
+
   const toggleTabularFilter = useCallback((key, e) => {
     const rect = e.currentTarget.getBoundingClientRect();
     setTabularFilterPopoverPos({ top: rect.bottom + 4, left: rect.left, anchorTop: rect.top });
@@ -4715,6 +4816,11 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     const SELECT_ARROW = 28; // extra room for the dropdown chevron on enum columns
 
     return visibleTabularColumns.map((column) => {
+      // While the in-grid header handle is being dragged, preview its live width
+      // immediately rather than waiting on the round-trip save to come back.
+      if (tabularHeaderResizeState?.key === column.key && tabularHeaderResizeWidth != null) {
+        return Math.min(tabularHeaderResizeWidth, maxPx);
+      }
       const viewW = activeTabularView.columnWidths?.[column.key];
       if (viewW > 0) return Math.min(viewW, maxPx);
       if (column.width) return Math.min(column.width, maxPx);
@@ -4737,7 +4843,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       return Math.min(Math.max(Math.ceil(maxW), 80), maxPx);
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visibleTabularColumns, activeTabularView, nodeList.length]);
+  }, [visibleTabularColumns, activeTabularView, nodeList.length, tabularHeaderResizeState, tabularHeaderResizeWidth]);
 
   const ownershipTabularColumnWidths = useMemo(() => {
     const maxPx = (typeof window !== "undefined" ? window.innerWidth : 1280) * 0.4;
@@ -7765,6 +7871,25 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                                       </button>
                                     )}
                                   </div>
+                                  {canEditActiveTabularView && (
+                                    <div
+                                      className={`tabular-col-resize-handle${tabularHeaderResizeState?.key === column.key ? " tabular-col-resize-handle--active" : ""}`}
+                                      title="Drag to resize column · double-click to reset to auto"
+                                      onMouseDown={(e) => {
+                                        if (e.button !== 0) return;
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        const startWidth = tabularColumnWidths[colIdx];
+                                        setTabularHeaderResizeWidth(startWidth);
+                                        setTabularHeaderResizeState({ key: column.key, startX: e.clientX, startWidth });
+                                      }}
+                                      onDoubleClick={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        saveColumnWidth(column.key, null);
+                                      }}
+                                    />
+                                  )}
                                 </th>
                               );
                             })}
@@ -7899,11 +8024,10 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
 
                 {tabularViewDialogOpen && (
                   <Dialog open={tabularViewDialogOpen} onOpenChange={requestCloseTabularViewDialog}>
-                    <DialogContent style={{ width: "min(760px, 92vw)", maxWidth: "none" }}>
+                    <DialogContent className="dialog-content--tall" style={{ width: "80vw", maxWidth: "none" }}>
                       <DialogHeader>
                         <DialogTitle>
-                          Customize View
-                          <span style={{ fontWeight: 400, color: '#64748b', fontSize: '14px', marginLeft: 10 }}>{activeTabularView.name}</span>
+                          {activeTabularView.name}
                           {activeTabularView.id !== DEFAULT_TABULAR_VIEW_ID && activeTabularView.authorities?.length > 1 && (
                             <span style={{ fontWeight: 400, color: '#64748b', fontSize: '12px', marginLeft: 10 }}>
                               (Shared — {activeTabularView.myAuthority === "owner" ? "you own this view" : activeTabularView.myAuthority === "edit" ? "you can edit" : "view only"})
@@ -7911,6 +8035,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                           )}
                         </DialogTitle>
                       </DialogHeader>
+                      <div className="dialog-body">
                       <div className="tabular-view-editor">
                         <div className="tabular-view-meta-section">
                           <div className="tabular-view-meta-row">
@@ -8052,94 +8177,131 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                             )}
                           </div>
                         )}
-                        <div className="tabular-view-columns">
-                          <div className="tabular-view-section-title" style={{ marginTop: 10, marginLeft: 10 }}>In View</div>
+                        <div className="tabular-view-list-section">
+                          <div className="tabular-view-section-title" style={{ marginLeft: 10 }}>In View</div>
                           <div style={{ fontSize: 11, color: '#94a3b8', marginLeft: 10, marginBottom: 4 }}>Drag rows to reorder · Drag right edge of field bar to set column width · Double-click bar to reset to auto</div>
-                          {tabularViewDraft.columnOrder.map((key, idx) => {
-                            const col = allTabularColumns.find((c) => c.key === key);
-                            if (!col) return null;
-                            return (
-                              <div
-                                key={key}
-                                className={`tabular-view-column-row${tabularDragOverKey === key && tabularDragKey !== key ? ' tabular-drag-over' : ''}`}
-                                draggable
-                                onDragStart={() => setTabularDragKey(key)}
-                                onDragOver={(e) => { e.preventDefault(); setTabularDragOverKey(key); }}
-                                onDragLeave={() => setTabularDragOverKey(null)}
-                                onDrop={() => { handleTabularDragDrop(tabularDragKey, key); setTabularDragKey(null); setTabularDragOverKey(null); }}
-                                onDragEnd={() => { setTabularDragKey(null); setTabularDragOverKey(null); }}
-                              >
-                                <span className="tabular-drag-handle" title="Drag to reorder">⠿</span>
-                                <input
-                                  type="checkbox"
-                                  className="tabular-col-checkbox"
-                                  checked
-                                  onChange={() => toggleTabularDraftSelected(key)}
-                                  title="Remove from view"
-                                />
-                                {(() => {
-                                  const colWidth = tabularViewDraft.columnWidths?.[key];
-                                  const isAuto = !colWidth;
-                                  const visualWidth = colWidth || 160;
-                                  return (
-                                    <div
-                                      className={`tabular-col-width-bar${isAuto ? ' tabular-col-width-bar--auto' : ''}`}
-                                      style={{ width: visualWidth }}
-                                      draggable={false}
-                                      onDragStart={(e) => e.stopPropagation()}
-                                      onDoubleClick={() => {
-                                        setTabularViewDraft((prev) => {
-                                          const cw = { ...(prev.columnWidths || {}) };
-                                          delete cw[key];
-                                          return { ...prev, columnWidths: cw };
-                                        });
-                                      }}
-                                      title={isAuto ? 'Auto width — drag right edge to set; double-click to reset' : `${colWidth}px — double-click to reset to auto`}
-                                    >
-                                      <span className="tabular-col-width-bar-label">{col.label}</span>
+                          <div
+                            className="tabular-view-columns"
+                            ref={tabularInViewListRef}
+                            onDragOver={handleTabularInViewListDragOver}
+                            onDragLeave={() => { tabularInViewAutoScrollDirRef.current = 0; }}
+                          >
+                            {/* Oversized "send to top" drop target — a careful, precise drop right at a
+                                row's own top edge isn't required; dropping anywhere on this strip moves
+                                the dragged field to the very first position. Also sidesteps the original
+                                bug report: no auto-scroll is needed just to reach the top of the list. */}
+                            <div
+                              className={`tabular-view-drop-zone${tabularDragOverKey === "__top__" ? ' tabular-drag-over' : ''}`}
+                              onDragOver={(e) => { e.preventDefault(); setTabularDragOverKey("__top__"); }}
+                              onDragLeave={() => setTabularDragOverKey((prev) => (prev === "__top__" ? null : prev))}
+                              onDrop={() => {
+                                const firstKey = tabularViewDraft.columnOrder[0];
+                                if (firstKey) handleTabularDragDrop(tabularDragKey, firstKey);
+                                setTabularDragKey(null); setTabularDragOverKey(null);
+                              }}
+                            />
+                            {tabularViewDraft.columnOrder.map((key) => {
+                              const col = allTabularColumns.find((c) => c.key === key);
+                              if (!col) return null;
+                              return (
+                                <div
+                                  key={key}
+                                  className={`tabular-view-column-row${tabularDragOverKey === key && tabularDragKey !== key ? ' tabular-drag-over' : ''}`}
+                                  draggable
+                                  onDragStart={() => setTabularDragKey(key)}
+                                  onDragOver={(e) => { e.preventDefault(); setTabularDragOverKey(key); }}
+                                  onDragLeave={() => setTabularDragOverKey(null)}
+                                  onDrop={() => { handleTabularDragDrop(tabularDragKey, key); setTabularDragKey(null); setTabularDragOverKey(null); }}
+                                  onDragEnd={() => { setTabularDragKey(null); setTabularDragOverKey(null); }}
+                                >
+                                  <span className="tabular-drag-handle" title="Drag to reorder">⠿</span>
+                                  <input
+                                    type="checkbox"
+                                    className="tabular-col-checkbox"
+                                    checked
+                                    onChange={() => toggleTabularDraftSelected(key)}
+                                    title="Remove from view"
+                                  />
+                                  {(() => {
+                                    const colWidth = tabularViewDraft.columnWidths?.[key];
+                                    const isAuto = !colWidth;
+                                    const visualWidth = colWidth || 160;
+                                    return (
                                       <div
-                                        className="tabular-col-width-bar-handle"
-                                        onMouseDown={(e) => {
-                                          e.preventDefault();
-                                          e.stopPropagation();
-                                          setTabularWidthDragState({ key, startX: e.clientX, startWidth: visualWidth });
+                                        className={`tabular-col-width-bar${isAuto ? ' tabular-col-width-bar--auto' : ''}`}
+                                        style={{ width: visualWidth }}
+                                        draggable={false}
+                                        onDragStart={(e) => e.stopPropagation()}
+                                        onDoubleClick={() => {
+                                          setTabularViewDraft((prev) => {
+                                            const cw = { ...(prev.columnWidths || {}) };
+                                            delete cw[key];
+                                            return { ...prev, columnWidths: cw };
+                                          });
                                         }}
-                                      />
-                                    </div>
-                                  );
-                                })()}
-                                {(() => {
-                                  const { filterType } = getColumnFilterConfig(col);
-                                  if (!filterType) return null;
-                                  const hasFilter = !isFilterEmpty(tabularViewDraft.filters?.[key]);
-                                  return (
-                                    <button
-                                      type="button"
-                                      className={`tabular-filter-btn${hasFilter ? " tabular-filter-btn--active" : ""}`}
-                                      title={hasFilter ? "Filter active" : "Filter"}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        const rect = e.currentTarget.getBoundingClientRect();
-                                        setTabularDraftFilterPopoverPos({ top: rect.bottom + 4, left: rect.left, anchorTop: rect.top });
-                                        setTabularDraftFilterKey((prev) => (prev === key ? null : key));
-                                      }}
-                                    >
-                                      <Filter size={11} />
-                                    </button>
-                                  );
-                                })()}
+                                        title={isAuto ? 'Auto width — drag right edge to set; double-click to reset' : `${colWidth}px — double-click to reset to auto`}
+                                      >
+                                        <span className="tabular-col-width-bar-label">{col.label}</span>
+                                        <div
+                                          className="tabular-col-width-bar-handle"
+                                          onMouseDown={(e) => {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            setTabularWidthDragState({ key, startX: e.clientX, startWidth: visualWidth });
+                                          }}
+                                        />
+                                      </div>
+                                    );
+                                  })()}
+                                  {(() => {
+                                    const { filterType } = getColumnFilterConfig(col);
+                                    if (!filterType) return null;
+                                    const hasFilter = !isFilterEmpty(tabularViewDraft.filters?.[key]);
+                                    return (
+                                      <button
+                                        type="button"
+                                        className={`tabular-filter-btn${hasFilter ? " tabular-filter-btn--active" : ""}`}
+                                        title={hasFilter ? "Filter active" : "Filter"}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          const rect = e.currentTarget.getBoundingClientRect();
+                                          setTabularDraftFilterPopoverPos({ top: rect.bottom + 4, left: rect.left, anchorTop: rect.top });
+                                          setTabularDraftFilterKey((prev) => (prev === key ? null : key));
+                                        }}
+                                      >
+                                        <Filter size={11} />
+                                      </button>
+                                    );
+                                  })()}
+                                </div>
+                              );
+                            })}
+                            {/* Oversized "send to bottom" drop target, mirroring the one above. */}
+                            <div
+                              className={`tabular-view-drop-zone${tabularDragOverKey === "__bottom__" ? ' tabular-drag-over' : ''}`}
+                              onDragOver={(e) => { e.preventDefault(); setTabularDragOverKey("__bottom__"); }}
+                              onDragLeave={() => setTabularDragOverKey((prev) => (prev === "__bottom__" ? null : prev))}
+                              onDrop={() => {
+                                const order = tabularViewDraft.columnOrder;
+                                const lastKey = order[order.length - 1];
+                                if (lastKey) handleTabularDragDrop(tabularDragKey, lastKey);
+                                setTabularDragKey(null); setTabularDragOverKey(null);
+                              }}
+                            />
+                          </div>
+                        </div>
+                        <div className="tabular-view-list-section">
+                          <div className="tabular-view-section-title" style={{ marginLeft: 10 }}>Available Fields</div>
+                          <div className="tabular-view-columns">
+                            {availableTabularColumns.map((col) => (
+                              <div key={col.key} className="tabular-view-column-row">
+                                <label className="tabular-view-column-toggle">
+                                  <input type="checkbox" checked={false} onChange={() => toggleTabularDraftSelected(col.key)} />
+                                  <span>{col.label}</span>
+                                </label>
                               </div>
-                            );
-                          })}
-                          <div className="tabular-view-section-title" style={{ marginBottom: 4, marginTop: 10, marginLeft: 10 }}>Available Fields</div>
-                          {availableTabularColumns.map((col) => (
-                            <div key={col.key} className="tabular-view-column-row">
-                              <label className="tabular-view-column-toggle">
-                                <input type="checkbox" checked={false} onChange={() => toggleTabularDraftSelected(col.key)} />
-                                <span>{col.label}</span>
-                              </label>
-                            </div>
-                          ))}
+                            ))}
+                          </div>
                         </div>
                       </div>
                       {tabularDraftFilterKey && (() => {
@@ -8157,6 +8319,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                           />
                         );
                       })()}
+                      </div>
                       <DialogFooter style={{ justifyContent: "space-between" }}>
                         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                           <Button type="button" variant="outline" onClick={updateCurrentTabularView} disabled={!canEditActiveTabularView}>Save</Button>
