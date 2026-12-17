@@ -535,6 +535,39 @@ export async function queryExportReports(clientId) {
   });
 }
 
+// ─── Shared Tabular Views ─────────────────────────────────────────────────────
+// One record per view (PK = clientId, SK = viewId). Visibility/edit rights are
+// carried on the item itself via its `authorities` list — see app.js for the
+// authority-resolution logic that filters/guards access to these items.
+
+export const SHARED_VIEWS_TABLE =
+  process.env.DYNAMODB_TABLE_SHARED_VIEWS || "EMPlusSharedViews";
+
+export async function getSharedView(clientId, viewId) {
+  const result = await ddb.send(
+    new GetCommand({ TableName: SHARED_VIEWS_TABLE, Key: { clientId, viewId } })
+  );
+  return result.Item || null;
+}
+
+export async function putSharedView(item) {
+  await ddb.send(new PutCommand({ TableName: SHARED_VIEWS_TABLE, Item: item }));
+}
+
+export async function deleteSharedView(clientId, viewId) {
+  await ddb.send(
+    new DeleteCommand({ TableName: SHARED_VIEWS_TABLE, Key: { clientId, viewId } })
+  );
+}
+
+export async function querySharedViews(clientId) {
+  return paginatedQuery({
+    TableName: SHARED_VIEWS_TABLE,
+    KeyConditionExpression: "clientId = :c",
+    ExpressionAttributeValues: { ":c": clientId },
+  });
+}
+
 // ─── Clients ─────────────────────────────────────────────────────────────────
 // One record per client (PK = clientId, no sort key).
 

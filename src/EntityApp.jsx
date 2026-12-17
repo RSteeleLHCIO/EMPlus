@@ -890,20 +890,32 @@ const TABULAR_PREFS_STORAGE_KEY = "tabularPrefs";
 const TABLE_TEXT_AUTOSAVE_MS = 1000;
 const TABLE_SELECT_AUTOSAVE_MS = 50;
 
+const VIEW_AUTHORITY_LEVELS = ["owner", "edit", "view"];
+// Lenient client-side cleanup of a view's sharing list — keeps only well-shaped
+// entries. The server independently re-validates (and enforces ≥1 owner) on save.
+function sanitizeDraftAuthorities(list) {
+  if (!Array.isArray(list)) return null;
+  return list
+    .filter((e) => e && typeof e === "object" && String(e.user || "").trim() && VIEW_AUTHORITY_LEVELS.includes(e.authority))
+    .map((e) => ({ user: String(e.user).trim(), authority: e.authority }));
+}
+
+// Tabular view *definitions* now live server-side in the shared views table (see
+// /api/tabular-views) so they can be shared among users — only the "which view was
+// I last looking at" pointer is still cached locally, for a snappy first paint.
 function readStoredTabularPrefs() {
   if (typeof window === "undefined") {
-    return { tabularViews: [], tabularViewsSelectedId: DEFAULT_TABULAR_VIEW_ID };
+    return { tabularViewsSelectedId: DEFAULT_TABULAR_VIEW_ID };
   }
   try {
     const raw = localStorage.getItem(TABULAR_PREFS_STORAGE_KEY);
-    if (!raw) return { tabularViews: [], tabularViewsSelectedId: DEFAULT_TABULAR_VIEW_ID };
+    if (!raw) return { tabularViewsSelectedId: DEFAULT_TABULAR_VIEW_ID };
     const parsed = JSON.parse(raw);
     return {
-      tabularViews: Array.isArray(parsed?.tabularViews) ? parsed.tabularViews : [],
       tabularViewsSelectedId: parsed?.tabularViewsSelectedId || DEFAULT_TABULAR_VIEW_ID,
     };
   } catch {
-    return { tabularViews: [], tabularViewsSelectedId: DEFAULT_TABULAR_VIEW_ID };
+    return { tabularViewsSelectedId: DEFAULT_TABULAR_VIEW_ID };
   }
 }
 
@@ -1741,7 +1753,8 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
   const [tableSavingKeys, setTableSavingKeys] = useState(() => new Set());
   const [tableRowErrors, setTableRowErrors] = useState({});
   const [tableNewRows, setTableNewRows] = useState([]);
-  const [tabularViews, setTabularViews] = useState(() => readStoredTabularPrefs().tabularViews);
+  // Content is loaded from the server (see loadTabularViews) — this just starts empty.
+  const [tabularViews, setTabularViews] = useState([]);
   const [selectedTabularViewId, setSelectedTabularViewId] = useState(() => {
     if (homeScreen?.viewMode === "tabular" && homeScreen?.selectedTabularViewId) {
       return homeScreen.selectedTabularViewId;
@@ -1764,6 +1777,10 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
   const [tabularSaveAsNewError, setTabularSaveAsNewError] = useState("");
   const [tabularDeleteConfirmOpen, setTabularDeleteConfirmOpen] = useState(false);
   const [ownershipDeleteConfirmOpen, setOwnershipDeleteConfirmOpen] = useState(false);
+  // ── Sharing controls inside the "Customize View" dialog ───────────────────
+  const [tabularShareAddUser, setTabularShareAddUser] = useState("");
+  const [tabularShareAddAuthority, setTabularShareAddAuthority] = useState("view");
+  const [tabularShareError, setTabularShareError] = useState("");
 
   // ── Tabular sub-mode (nodes vs ownerships) ────────────────────────────────
   const [tabularSubMode, setTabularSubMode] = useState("entities"); // "entities" | "persons" | "ownerships"
@@ -1797,12 +1814,13 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
   const [ownershipTableRowErrors, setOwnershipTableRowErrors] = useState({});
   const todayIso = useMemo(() => toIsoDate(new Date()), []);
 
+  // Tabular view *definitions* are persisted individually via /api/tabular-views;
+  // this payload only carries the "currently selected view" pointer saved on the user record.
   const getTabularPrefsPayload = useCallback((overrides = {}) => ({
-    tabularViews: overrides.tabularViews ?? tabularViews,
     tabularViewsSelectedId: overrides.tabularViewsSelectedId ?? selectedTabularViewId,
     ownershipTabularViews: overrides.ownershipTabularViews ?? ownershipTabularViews,
     ownershipTabularViewsSelectedId: overrides.ownershipTabularViewsSelectedId ?? selectedOwnershipTabularViewId,
-  }), [selectedTabularViewId, tabularViews, ownershipTabularViews, selectedOwnershipTabularViewId]);
+  }), [selectedTabularViewId, ownershipTabularViews, selectedOwnershipTabularViewId]);
 
   function checkDuplicateName(name) {
     const q = name.trim().toLowerCase();
@@ -2172,7 +2190,15 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
         const n = Number(v); if (n > 0) columnWidths[k] = n;
       }
     }
-    return { id, name, nodeKind: view.nodeKind || null, columnOrder: visibleOrder, sort, filters, columnWidths };
+    // authorities/myAuthority: who this view is shared with, and the caller's own
+    // access level on it (server-computed — kept here only so the UI can gate
+    // Save/Delete/Sharing controls; it's ignored by the server on write).
+    const authorities = sanitizeDraftAuthorities(view.authorities) || undefined;
+    return {
+      id, name, nodeKind: view.nodeKind || null, columnOrder: visibleOrder, sort, filters, columnWidths,
+      authorities,
+      myAuthority: view.myAuthority || undefined,
+    };
   }, []);
 
   const captureHomeScreen = useCallback(() => {
@@ -2244,11 +2270,10 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
   useEffect(() => {
     try {
       localStorage.setItem(TABULAR_PREFS_STORAGE_KEY, JSON.stringify({
-        tabularViews,
         tabularViewsSelectedId: selectedTabularViewId,
       }));
     } catch { }
-  }, [selectedTabularViewId, tabularViews]);
+  }, [selectedTabularViewId]);
 
   const readFileText = (file) =>
     new Promise((resolve, reject) => {
@@ -2352,6 +2377,42 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       loadDirectory();
     }
   }, [loadDirectory, token, apiBase]);
+
+  // ── Shared tabular views + the user directory used to pick who to share with ──
+  const [clientUserDirectory, setClientUserDirectory] = useState([]);
+
+  const loadTabularViews = useCallback(async ({ isActive } = {}) => {
+    const canUpdate = () => (typeof isActive === "function" ? isActive() : true);
+    try {
+      const views = await apiRequest("/api/tabular-views");
+      if (!canUpdate()) return;
+      if (Array.isArray(views)) {
+        setTabularViews(views.map(sanitizeTabularView).filter(Boolean));
+      }
+    } catch {
+      // Non-fatal: the tabular view list is a convenience, not core data.
+    }
+  }, [apiRequest, sanitizeTabularView]);
+
+  const loadUserDirectory = useCallback(async ({ isActive } = {}) => {
+    const canUpdate = () => (typeof isActive === "function" ? isActive() : true);
+    try {
+      const users = await apiRequest("/api/auth/users/directory");
+      if (!canUpdate()) return;
+      if (Array.isArray(users)) setClientUserDirectory(users);
+    } catch {
+      // Non-fatal: used only to populate the "share with…" picker.
+    }
+  }, [apiRequest]);
+
+  // Views can be shared with you by a colleague at any time, so refresh the list
+  // whenever the Tabular screen is (re)opened — not just once at app load.
+  useEffect(() => {
+    if (viewMode === "tabular" && apiBase) {
+      loadTabularViews();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode, apiBase]);
 
   // ── Time Machine ────────────────────────────────────────────────────────
   // Loads a read-only snapshot into nodeList/relList (stashing the live data first) so
@@ -3486,6 +3547,14 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     };
   }, [defaultTabularOrder, effectiveSelectedTabularViewId, tabularViewsForCurrentKind]);
 
+  // Sharing-authority gates: the Default view can never be edited/shared/deleted;
+  // a real shared view can be edited by its "owner"/"edit" grantees and its
+  // sharing list (and delete) managed only by an "owner".
+  const canEditActiveTabularView = activeTabularView.id !== DEFAULT_TABULAR_VIEW_ID
+    && (activeTabularView.myAuthority === "owner" || activeTabularView.myAuthority === "edit");
+  const canManageActiveTabularViewSharing = activeTabularView.id !== DEFAULT_TABULAR_VIEW_ID
+    && activeTabularView.myAuthority === "owner";
+
   const visibleTabularColumns = useMemo(
     () => resolveTabularColumns(activeTabularView.columnOrder, allTabularColumns),
     [activeTabularView.columnOrder, allTabularColumns]
@@ -3506,13 +3575,65 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       sort: tabularSort,
       filters: { ...tabularFilters },
       columnWidths: { ...(activeTabularView.columnWidths || {}) },
+      authorities: activeTabularView.authorities ? activeTabularView.authorities.map((e) => ({ ...e })) : undefined,
     };
     setTabularViewDraft(baselineDraft);
     setTabularDraftFilterKey(null);
     setTabularViewDiscardPromptOpen(false);
+    setTabularShareAddUser("");
+    setTabularShareAddAuthority("view");
     tabularViewDraftBaselineRef.current = JSON.stringify(baselineDraft);
     setTabularViewDialogOpen(true);
   }, [activeTabularView, defaultTabularOrder, tabularSort, tabularFilters, tabularSubMode]);
+
+  // Display helper: resolve a share entry's "user" value to a readable label.
+  const shareUserLabel = useCallback((user) => {
+    if (user === "*all") return "Everyone";
+    if (user === "*admin") return "Admins";
+    const match = clientUserDirectory.find((u) => u.loginId === user);
+    return match?.name || user;
+  }, [clientUserDirectory]);
+
+  const addTabularShareAuthority = useCallback(() => {
+    const user = (tabularShareAddUser || "").trim();
+    if (!user) return;
+    setTabularShareError("");
+    setTabularViewDraft((prev) => {
+      const existing = Array.isArray(prev.authorities) ? prev.authorities : [];
+      if (existing.some((e) => e.user === user)) {
+        setTabularShareError("That user already has access to this view.");
+        return prev;
+      }
+      return { ...prev, authorities: [...existing, { user, authority: tabularShareAddAuthority }] };
+    });
+    setTabularShareAddUser("");
+  }, [tabularShareAddUser, tabularShareAddAuthority]);
+
+  const removeTabularShareAuthority = useCallback((user) => {
+    setTabularShareError("");
+    setTabularViewDraft((prev) => {
+      const existing = Array.isArray(prev.authorities) ? prev.authorities : [];
+      const remaining = existing.filter((e) => e.user !== user);
+      if (!remaining.some((e) => e.authority === "owner")) {
+        setTabularShareError("A shared view must keep at least one owner.");
+        return prev;
+      }
+      return { ...prev, authorities: remaining };
+    });
+  }, []);
+
+  const changeTabularShareAuthorityLevel = useCallback((user, authority) => {
+    setTabularShareError("");
+    setTabularViewDraft((prev) => {
+      const existing = Array.isArray(prev.authorities) ? prev.authorities : [];
+      const next = existing.map((e) => (e.user === user ? { ...e, authority } : e));
+      if (!next.some((e) => e.authority === "owner")) {
+        setTabularShareError("A shared view must keep at least one owner.");
+        return prev;
+      }
+      return { ...prev, authorities: next };
+    });
+  }, []);
 
   const tabularViewDraftBaselineRef = useRef("");
   const [tabularViewDiscardPromptOpen, setTabularViewDiscardPromptOpen] = useState(false);
@@ -3581,17 +3702,44 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     );
   }, [tabularViews]);
 
-  const persistTabularViewPrefs = useCallback((nextViews, nextSelectedId) => {
+  // Persists only the "which view am I looking at" pointer on the user record;
+  // the view's own content lives in the shared views table (saved separately below).
+  const persistSelectedTabularViewId = useCallback((nextSelectedId) => {
     apiRequest("/api/auth/me", {
       method: "PATCH",
-      body: JSON.stringify({
-        tabularViews: nextViews,
-        tabularViewsSelectedId: nextSelectedId,
-      }),
+      body: JSON.stringify({ tabularViewsSelectedId: nextSelectedId }),
     }).catch((err) => {
       setRemoteStatus("error");
       setRemoteError(err.message || "Unable to save tabular view settings.");
     });
+  }, [apiRequest]);
+
+  // Creates or updates a shared view on the server. Returns the saved (server-echoed)
+  // view — including the caller's resulting `myAuthority` — or null on failure.
+  const saveSharedTabularView = useCallback(async (view) => {
+    const { id, myAuthority: _my, ...body } = view;
+    try {
+      const saved = await apiRequest(`/api/tabular-views/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(body),
+      });
+      return sanitizeTabularView(saved);
+    } catch (err) {
+      setRemoteStatus("error");
+      setRemoteError(err.message || "Unable to save the view.");
+      return null;
+    }
+  }, [apiRequest, sanitizeTabularView]);
+
+  const deleteSharedTabularView = useCallback(async (viewId) => {
+    try {
+      await apiRequest(`/api/tabular-views/${encodeURIComponent(viewId)}`, { method: "DELETE" });
+      return true;
+    } catch (err) {
+      setRemoteStatus("error");
+      setRemoteError(err.message || "Unable to delete the view.");
+      return false;
+    }
   }, [apiRequest]);
 
   const saveTabularViewAsNew = useCallback(() => {
@@ -3601,20 +3749,19 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
   }, []);
 
   const saveCurrentTabularViewLive = useCallback(() => {
-    if (selectedTabularViewId === DEFAULT_TABULAR_VIEW_ID) return;
-    const selectedExists = tabularViews.some((v) => v.id === selectedTabularViewId);
-    if (!selectedExists) return;
-    const nextView = sanitizeTabularView({
+    if (!canEditActiveTabularView) return;
+    const draft = sanitizeTabularView({
       ...activeTabularView,
       id: selectedTabularViewId,
       sort: tabularSort,
       filters: { ...tabularFilters },
     });
-    if (!nextView) return;
-    const nextViews = tabularViews.map((v) => (v.id === selectedTabularViewId ? nextView : v));
-    setTabularViews(nextViews);
-    persistTabularViewPrefs(nextViews, selectedTabularViewId);
-  }, [activeTabularView, persistTabularViewPrefs, sanitizeTabularView, selectedTabularViewId, tabularFilters, tabularSort, tabularViews]);
+    if (!draft) return;
+    saveSharedTabularView(draft).then((saved) => {
+      if (!saved) return;
+      setTabularViews((prev) => prev.map((v) => (v.id === saved.id ? saved : v)));
+    });
+  }, [activeTabularView, canEditActiveTabularView, saveSharedTabularView, sanitizeTabularView, selectedTabularViewId, tabularFilters, tabularSort]);
 
   const openTabularSaveAsNewFromLive = useCallback(() => {
     setTabularViewDraft({
@@ -3623,6 +3770,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       filters: { ...tabularFilters },
       columnOrder: [...(activeTabularView.columnOrder || defaultTabularOrder)],
       columnWidths: { ...(activeTabularView.columnWidths || {}) },
+      authorities: undefined, // a fork always starts out owned solely by its creator
     });
     setTabularSaveAsNewName("");
     setTabularSaveAsNewError("");
@@ -3639,62 +3787,63 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       return;
     }
     const id = `view-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const nextView = sanitizeTabularView({ ...tabularViewDraft, id, name });
-    if (!nextView) return;
-    const nextViews = [...tabularViews, nextView];
-    setTabularViews(nextViews);
-    setSelectedTabularViewId(nextView.id);
-    persistTabularViewPrefs(nextViews, nextView.id);
-    setTabularSaveAsNewOpen(false);
-    setTabularViewDialogOpen(false);
-  }, [isDuplicateTabularViewName, persistTabularViewPrefs, sanitizeTabularView, tabularSaveAsNewName, tabularViewDraft, tabularViews]);
+    const draft = sanitizeTabularView({ ...tabularViewDraft, id, name, authorities: [{ user: myLoginId, authority: "owner" }] });
+    if (!draft) return;
+    saveSharedTabularView(draft).then((saved) => {
+      if (!saved) return;
+      setTabularViews((prev) => [...prev, saved]);
+      setSelectedTabularViewId(saved.id);
+      persistSelectedTabularViewId(saved.id);
+      setTabularSaveAsNewOpen(false);
+      setTabularViewDialogOpen(false);
+    });
+  }, [isDuplicateTabularViewName, myLoginId, persistSelectedTabularViewId, saveSharedTabularView, sanitizeTabularView, tabularSaveAsNewName, tabularViewDraft]);
 
   const updateCurrentTabularView = useCallback(() => {
-    if (selectedTabularViewId === DEFAULT_TABULAR_VIEW_ID) return;
-    const selectedExists = tabularViews.some((v) => v.id === selectedTabularViewId);
-    if (!selectedExists) return;
+    if (!canEditActiveTabularView) return;
     const name = tabularViewDraft.name || activeTabularView.name || "";
-    const nextView = sanitizeTabularView({ ...tabularViewDraft, id: selectedTabularViewId, name });
-    if (!nextView) return;
-    const nextViews = tabularViews.map((v) => (v.id === selectedTabularViewId ? nextView : v));
-    setTabularViews(nextViews);
-    persistTabularViewPrefs(nextViews, selectedTabularViewId);
-    setTabularFilters(nextView.filters || {});
-    setTabularSort(nextView.sort || null);
-    setTabularViewDialogOpen(false);
-  }, [activeTabularView.name, persistTabularViewPrefs, sanitizeTabularView, selectedTabularViewId, tabularViewDraft, tabularViews]);
+    const draft = sanitizeTabularView({ ...tabularViewDraft, id: selectedTabularViewId, name });
+    if (!draft) return;
+    saveSharedTabularView(draft).then((saved) => {
+      if (!saved) return;
+      setTabularViews((prev) => prev.map((v) => (v.id === saved.id ? saved : v)));
+      setTabularFilters(saved.filters || {});
+      setTabularSort(saved.sort || null);
+      setTabularViewDialogOpen(false);
+    });
+  }, [activeTabularView.name, canEditActiveTabularView, saveSharedTabularView, sanitizeTabularView, selectedTabularViewId, tabularViewDraft]);
 
   const deleteCurrentTabularView = useCallback(() => {
-    if (selectedTabularViewId === DEFAULT_TABULAR_VIEW_ID) return;
+    if (!canManageActiveTabularViewSharing) return; // only an owner may delete
     setTabularDeleteConfirmOpen(true);
-  }, [selectedTabularViewId]);
+  }, [canManageActiveTabularViewSharing]);
 
   const confirmTabularViewDelete = useCallback(() => {
-    if (selectedTabularViewId === DEFAULT_TABULAR_VIEW_ID) return;
-    const nextViews = tabularViews.filter((v) => v.id !== selectedTabularViewId);
-    setTabularViews(nextViews);
-    setSelectedTabularViewId(DEFAULT_TABULAR_VIEW_ID);
-    persistTabularViewPrefs(nextViews, DEFAULT_TABULAR_VIEW_ID);
-    // If this view was the saved home screen, reset and persist the home screen
-    if (homeScreen?.viewMode === "tabular" && homeScreen?.selectedTabularViewId === selectedTabularViewId) {
-      const updatedHomeScreen = { ...homeScreen, selectedTabularViewId: DEFAULT_TABULAR_VIEW_ID };
-      setHomeScreen(updatedHomeScreen);
-      try { localStorage.setItem("homeScreen", JSON.stringify(updatedHomeScreen)); } catch { }
-      apiRequest("/api/auth/me", {
-        method: "PATCH",
-        body: JSON.stringify({
-          homeScreen: updatedHomeScreen,
-          ...getTabularPrefsPayload({
-            tabularViews: nextViews,
-            tabularViewsSelectedId: DEFAULT_TABULAR_VIEW_ID,
+    if (!canManageActiveTabularViewSharing) return;
+    const viewId = selectedTabularViewId;
+    deleteSharedTabularView(viewId).then((ok) => {
+      if (!ok) return;
+      setTabularViews((prev) => prev.filter((v) => v.id !== viewId));
+      setSelectedTabularViewId(DEFAULT_TABULAR_VIEW_ID);
+      persistSelectedTabularViewId(DEFAULT_TABULAR_VIEW_ID);
+      // If this view was the saved home screen, reset and persist the home screen
+      if (homeScreen?.viewMode === "tabular" && homeScreen?.selectedTabularViewId === viewId) {
+        const updatedHomeScreen = { ...homeScreen, selectedTabularViewId: DEFAULT_TABULAR_VIEW_ID };
+        setHomeScreen(updatedHomeScreen);
+        try { localStorage.setItem("homeScreen", JSON.stringify(updatedHomeScreen)); } catch { }
+        apiRequest("/api/auth/me", {
+          method: "PATCH",
+          body: JSON.stringify({
+            homeScreen: updatedHomeScreen,
+            ...getTabularPrefsPayload({ tabularViewsSelectedId: DEFAULT_TABULAR_VIEW_ID }),
           }),
-        }),
-      }).catch(() => { });
-    }
-    setTabularViewNameError("");
-    setTabularDeleteConfirmOpen(false);
-    setTabularViewDialogOpen(false);
-  }, [apiRequest, getTabularPrefsPayload, homeScreen, persistTabularViewPrefs, selectedTabularViewId, tabularViews]);
+        }).catch(() => { });
+      }
+      setTabularViewNameError("");
+      setTabularDeleteConfirmOpen(false);
+      setTabularViewDialogOpen(false);
+    });
+  }, [apiRequest, canManageActiveTabularViewSharing, deleteSharedTabularView, getTabularPrefsPayload, homeScreen, persistSelectedTabularViewId, selectedTabularViewId]);
 
 
   // ── Ownership tabular view management ─────────────────────────────────────
@@ -5138,11 +5287,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
           setClientDisplayName(data.clientName);
           try { localStorage.setItem("clientDisplayName", data.clientName); } catch { }
         }
-        if (Array.isArray(data?.tabularViews)) {
-          const views = data.tabularViews.map(sanitizeTabularView).filter(Boolean);
-          setTabularViews(views);
-          setSelectedTabularViewId(data?.tabularViewsSelectedId || DEFAULT_TABULAR_VIEW_ID);
-        }
+        setSelectedTabularViewId(data?.tabularViewsSelectedId || DEFAULT_TABULAR_VIEW_ID);
         if (Array.isArray(data?.ownershipTabularViews)) {
           const oviews = data.ownershipTabularViews.map(sanitizeOwnershipTabularView).filter(Boolean);
           setOwnershipTabularViews(oviews);
@@ -5153,6 +5298,8 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
         try { localStorage.setItem("homeScreen", JSON.stringify(data.homeScreen)); } catch { }
         restoreHomeScreen(data.homeScreen);
       }).catch(() => { }).finally(() => { if (active) setProfileLoading(false); });
+      loadTabularViews({ isActive: () => active });
+      loadUserDirectory({ isActive: () => active });
     }
     return () => {
       active = false;
@@ -6924,7 +7071,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                     >
                       <option value={DEFAULT_TABULAR_VIEW_ID}>Default</option>
                       {tabularViewsForCurrentKind.map((v) => (
-                        <option key={v.id} value={v.id}>{v.name}</option>
+                        <option key={v.id} value={v.id}>{v.name}{v.authorities?.length > 1 ? " (Shared)" : ""}</option>
                       ))}
                     </select>
                     <button type="button" className="tabular-toolbar-icon-btn" title="Customize view" onClick={openTabularViewManager}>
@@ -6934,7 +7081,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                       type="button"
                       className="tabular-toolbar-icon-btn"
                       title="Save current view"
-                      disabled={effectiveSelectedTabularViewId === DEFAULT_TABULAR_VIEW_ID}
+                      disabled={!canEditActiveTabularView}
                       onClick={saveCurrentTabularViewLive}
                     >
                       <Save size={14} />
@@ -7174,6 +7321,11 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                         <DialogTitle>
                           Customize View
                           <span style={{ fontWeight: 400, color: '#64748b', fontSize: '14px', marginLeft: 10 }}>{activeTabularView.name}</span>
+                          {activeTabularView.id !== DEFAULT_TABULAR_VIEW_ID && activeTabularView.authorities?.length > 1 && (
+                            <span style={{ fontWeight: 400, color: '#64748b', fontSize: '12px', marginLeft: 10 }}>
+                              (Shared — {activeTabularView.myAuthority === "owner" ? "you own this view" : activeTabularView.myAuthority === "edit" ? "you can edit" : "view only"})
+                            </span>
+                          )}
                         </DialogTitle>
                       </DialogHeader>
                       <div className="tabular-view-editor">
@@ -7234,6 +7386,70 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                             </div>
                           )}
                         </div>
+                        {activeTabularView.id !== DEFAULT_TABULAR_VIEW_ID && (
+                          <div className="tabular-view-meta-section">
+                            <div className="tabular-view-meta-row" style={{ alignItems: "flex-start" }}>
+                              <span className="tabular-view-label">Shared with:</span>
+                              <div className="tabular-view-filter-pills">
+                                {(tabularViewDraft.authorities || []).map((entry) => (
+                                  <span key={entry.user} className="tabular-share-chip">
+                                    {shareUserLabel(entry.user)}
+                                    {canManageActiveTabularViewSharing ? (
+                                      <select
+                                        className="tabular-meta-select"
+                                        style={{ marginLeft: 6 }}
+                                        value={entry.authority}
+                                        onChange={(e) => changeTabularShareAuthorityLevel(entry.user, e.target.value)}
+                                      >
+                                        <option value="view">view</option>
+                                        <option value="edit">edit</option>
+                                        <option value="owner">owner</option>
+                                      </select>
+                                    ) : (
+                                      <span style={{ marginLeft: 6, color: "#64748b" }}>({entry.authority})</span>
+                                    )}
+                                    {canManageActiveTabularViewSharing && (
+                                      <button type="button" className="tabular-share-chip-x" title="Remove access"
+                                        onClick={() => removeTabularShareAuthority(entry.user)}
+                                      >×</button>
+                                    )}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                            {canManageActiveTabularViewSharing && (
+                              <div className="tabular-view-meta-row">
+                                <select
+                                  className="tabular-meta-select"
+                                  value={tabularShareAddUser}
+                                  onChange={(e) => setTabularShareAddUser(e.target.value)}
+                                >
+                                  <option value="">— add person or group —</option>
+                                  <option value="*all">Everyone</option>
+                                  <option value="*admin">Admins</option>
+                                  {clientUserDirectory
+                                    .filter((u) => u.loginId !== myLoginId && !(tabularViewDraft.authorities || []).some((e) => e.user === u.loginId))
+                                    .map((u) => <option key={u.loginId} value={u.loginId}>{u.name || u.loginId}</option>)}
+                                </select>
+                                <select
+                                  className="tabular-meta-select"
+                                  value={tabularShareAddAuthority}
+                                  onChange={(e) => setTabularShareAddAuthority(e.target.value)}
+                                >
+                                  <option value="view">view</option>
+                                  <option value="edit">edit</option>
+                                  <option value="owner">owner</option>
+                                </select>
+                                <Button type="button" variant="outline" onClick={addTabularShareAuthority} disabled={!tabularShareAddUser}>Add</Button>
+                              </div>
+                            )}
+                            {tabularShareError && (
+                              <div className="tabular-view-meta-row">
+                                <span style={{ color: "#dc2626", fontSize: 12 }}>{tabularShareError}</span>
+                              </div>
+                            )}
+                          </div>
+                        )}
                         <div className="tabular-view-columns">
                           <div className="tabular-view-section-title" style={{ marginTop: 10, marginLeft: 10 }}>In View</div>
                           <div style={{ fontSize: 11, color: '#94a3b8', marginLeft: 10, marginBottom: 4 }}>Drag rows to reorder · Drag right edge of field bar to set column width · Double-click bar to reset to auto</div>
@@ -7341,11 +7557,15 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                       })()}
                       <DialogFooter style={{ justifyContent: "space-between" }}>
                         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                          <Button type="button" variant="outline" onClick={updateCurrentTabularView} disabled={selectedTabularViewId === DEFAULT_TABULAR_VIEW_ID}>Save</Button>
-                          {selectedTabularViewId === DEFAULT_TABULAR_VIEW_ID && (
-                            <span style={{ fontSize: 12, color: "#64748b" }}>The Default view can't be changed — use Save As New… to keep your changes.</span>
+                          <Button type="button" variant="outline" onClick={updateCurrentTabularView} disabled={!canEditActiveTabularView}>Save</Button>
+                          {!canEditActiveTabularView && (
+                            <span style={{ fontSize: 12, color: "#64748b" }}>
+                              {selectedTabularViewId === DEFAULT_TABULAR_VIEW_ID
+                                ? "The Default view can't be changed — use Save As New… to keep your changes."
+                                : "You have view-only access to this shared view — use Save As New… to keep your changes."}
+                            </span>
                           )}
-                          {selectedTabularViewId !== DEFAULT_TABULAR_VIEW_ID && (
+                          {canManageActiveTabularViewSharing && (
                             <Button type="button" variant="outline" onClick={deleteCurrentTabularView}>Delete This View</Button>
                           )}
                         </div>
@@ -7366,13 +7586,13 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                       </DialogHeader>
                       <div style={{ paddingTop: 4 }}>
                         You have changes to the <strong>{activeTabularView.name}</strong> view that haven't been saved.
-                        {selectedTabularViewId === DEFAULT_TABULAR_VIEW_ID && " The Default view can't be changed, but you can keep these changes as a new view."}
+                        {!canEditActiveTabularView && " This view can't be changed directly, but you can keep these changes as a new view."}
                       </div>
                       <DialogFooter style={{ marginTop: 20 }}>
                         <Button type="button" variant="secondary" onClick={closeTabularViewDialog}>
                           Continue with cancel (lose changes)
                         </Button>
-                        {selectedTabularViewId === DEFAULT_TABULAR_VIEW_ID ? (
+                        {!canEditActiveTabularView ? (
                           <Button type="button" variant="outline" onClick={() => { setTabularViewDiscardPromptOpen(false); saveTabularViewAsNew(); }}>
                             Save As New…
                           </Button>

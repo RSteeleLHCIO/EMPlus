@@ -42,6 +42,10 @@ import {
   putExportReport,
   deleteExportReport,
   queryExportReports,
+  getSharedView,
+  putSharedView,
+  deleteSharedView,
+  querySharedViews,
   getClient,
   putClient,
 } from "./dynamoClient.js";
@@ -1130,6 +1134,43 @@ const requireAdmin = async (req, res, next) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+};
+
+// ─── Shared-view authority helpers ─────────────────────────────────────────
+// A view's `authorities` list is shaped [{ user: <loginId|"*all"|"*admin">, authority: "owner"|"edit"|"view" }].
+// "*all" matches every user of the view's client; "*admin" matches every "admin"-role user of that client.
+const VIEW_AUTHORITY_LEVELS = ["view", "edit", "owner"];
+
+const authorityRank = (level) => VIEW_AUTHORITY_LEVELS.indexOf(level);
+
+// Returns the caller's highest matching authority on `view` ("owner"|"edit"|"view"), or null if none match.
+const resolveViewAuthority = (view, loginId, role) => {
+  let best = null;
+  for (const entry of (view?.authorities || [])) {
+    if (!entry || typeof entry !== "object") continue;
+    const matches = entry.user === loginId
+      || entry.user === "*all"
+      || (entry.user === "*admin" && role === "admin");
+    if (!matches) continue;
+    if (authorityRank(entry.authority) > authorityRank(best)) best = entry.authority;
+  }
+  return best;
+};
+
+// Validates and normalizes a client-supplied authorities list. Returns null if invalid
+// or if it would leave the view with no owner at all.
+const sanitizeViewAuthorities = (list) => {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const clean = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object") return null;
+    const user = String(entry.user || "").trim();
+    const authority = String(entry.authority || "").trim();
+    if (!user || !VIEW_AUTHORITY_LEVELS.includes(authority)) return null;
+    clean.push({ user: (user === "*all" || user === "*admin") ? user : user.toLowerCase(), authority });
+  }
+  if (!clean.some((e) => e.authority === "owner")) return null;
+  return clean;
 };
 
 // POST /api/admin/impersonate — issue a user-scoped token for an admin to test
@@ -2879,6 +2920,118 @@ app.delete("/api/export-reports/:reportId", async (req, res) => {
   }
 });
 
+// ─── SHARED TABULAR VIEWS ──────────────────────────────────────────────────────
+// Tabular views (entity/person table layouts) live in their own table so they can
+// be shared among several users, rather than only being visible to their creator.
+
+const toSharedViewResponse = (item, myAuthority) => {
+  const { clientId: _c, ...rest } = item;
+  return { ...rest, myAuthority };
+};
+
+// GET /api/tabular-views — every view in this client that the caller can see
+// (their own, or shared with them via "*all"/"*admin"/their loginId specifically).
+app.get("/api/tabular-views", async (req, res) => {
+  try {
+    const client = req.auth.clientId;
+    const me = await getUser(req.auth.loginId);
+    const role = me?.role || "user";
+    const items = await querySharedViews(client);
+    const visible = items
+      .map((item) => {
+        const myAuthority = resolveViewAuthority(item, req.auth.loginId, role);
+        return myAuthority ? toSharedViewResponse(item, myAuthority) : null;
+      })
+      .filter(Boolean);
+    res.json(visible);
+  } catch (err) {
+    console.error("/api/tabular-views GET error", err);
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// PUT /api/tabular-views/:viewId — create (if new) or update (if the caller has
+// owner/edit authority). Only an owner may change the `authorities` list itself.
+app.put("/api/tabular-views/:viewId", async (req, res) => {
+  try {
+    const client = req.auth.clientId;
+    const { viewId } = req.params;
+    const me = await getUser(req.auth.loginId);
+    const role = me?.role || "user";
+    const { name, nodeKind, columnOrder, columnWidths, sort, filters, authorities } = req.body || {};
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ error: "name is required" });
+    }
+    if (!Array.isArray(columnOrder)) {
+      return res.status(400).json({ error: "columnOrder must be an array" });
+    }
+
+    const existing = await getSharedView(client, viewId);
+    const myAuthority = existing ? resolveViewAuthority(existing, req.auth.loginId, role) : "owner";
+    if (existing && myAuthority !== "owner" && myAuthority !== "edit") {
+      return res.status(403).json({ error: "You don't have permission to edit this view" });
+    }
+
+    let nextAuthorities = existing?.authorities || [];
+    if (authorities !== undefined && JSON.stringify(authorities) !== JSON.stringify(existing?.authorities || [])) {
+      if (myAuthority !== "owner") {
+        return res.status(403).json({ error: "Only an owner can change who this view is shared with" });
+      }
+      const clean = sanitizeViewAuthorities(authorities);
+      if (!clean) return res.status(400).json({ error: "authorities must be a non-empty list including at least one owner" });
+      nextAuthorities = clean;
+    }
+    if (!existing) {
+      // Creator always starts out as an owner of their own new view, even if omitted.
+      if (!nextAuthorities.some((e) => e.user === req.auth.loginId && e.authority === "owner")) {
+        nextAuthorities = [{ user: req.auth.loginId, authority: "owner" }, ...nextAuthorities.filter((e) => e.user !== req.auth.loginId)];
+      }
+    }
+
+    const now = new Date().toISOString();
+    const item = {
+      clientId: client,
+      viewId,
+      id: viewId,
+      name: String(name).trim(),
+      nodeKind: nodeKind || null,
+      columnOrder,
+      columnWidths: (columnWidths && typeof columnWidths === "object") ? columnWidths : {},
+      sort: (sort?.key && (sort.dir === "asc" || sort.dir === "desc")) ? { key: sort.key, dir: sort.dir } : null,
+      filters: (filters && typeof filters === "object") ? filters : {},
+      authorities: nextAuthorities,
+      createdBy: existing?.createdBy || req.auth.loginId,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+    await putSharedView(item);
+    res.json(toSharedViewResponse(item, resolveViewAuthority(item, req.auth.loginId, role)));
+  } catch (err) {
+    console.error("/api/tabular-views PUT error", err);
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// DELETE /api/tabular-views/:viewId — owner only.
+app.delete("/api/tabular-views/:viewId", async (req, res) => {
+  try {
+    const client = req.auth.clientId;
+    const { viewId } = req.params;
+    const me = await getUser(req.auth.loginId);
+    const role = me?.role || "user";
+    const existing = await getSharedView(client, viewId);
+    if (!existing) return res.status(404).json({ error: "view not found" });
+    if (resolveViewAuthority(existing, req.auth.loginId, role) !== "owner") {
+      return res.status(403).json({ error: "Only an owner can delete this view" });
+    }
+    await deleteSharedView(client, viewId);
+    res.json({ viewId });
+  } catch (err) {
+    console.error("/api/tabular-views DELETE error", err);
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
 // GET /api/auth/me — return the current user's profile (no password hash).
 // Also includes clientName from the client record so all users can display it.
 app.get("/api/auth/me", async (req, res) => {
@@ -2901,14 +3054,10 @@ app.patch("/api/auth/me", async (req, res) => {
   try {
     const user = await getUser(req.auth.loginId);
     if (!user) return res.status(404).json({ error: "User not found" });
-    const { name, email, cellPhone, workPhone, homeScreen, tabularViews, tabularViewsSelectedId } = req.body || {};
-    const normalizedTabularViews = Array.isArray(tabularViews)
-      ? tabularViews.map((view) => {
-          if (!view || typeof view !== "object") return null;
-          const { hidden, ...rest } = view;
-          return rest;
-        }).filter(Boolean)
-      : tabularViews;
+    // Note: tabular view *definitions* now live in the shared EMPlusSharedViews
+    // table (see /api/tabular-views) so they can be shared among several users.
+    // Only the caller's "which view am I currently looking at" pointer stays here.
+    const { name, email, cellPhone, workPhone, homeScreen, tabularViewsSelectedId } = req.body || {};
     const updated = {
       ...user,
       ...(name       !== undefined && { name:       String(name).trim() }),
@@ -2916,7 +3065,6 @@ app.patch("/api/auth/me", async (req, res) => {
       ...(cellPhone  !== undefined && { cellPhone:  String(cellPhone).trim() }),
       ...(workPhone  !== undefined && { workPhone:  String(workPhone).trim() }),
       ...(homeScreen !== undefined && { homeScreen: homeScreen }),
-      ...(tabularViews !== undefined && { tabularViews: normalizedTabularViews }),
       ...(tabularViewsSelectedId !== undefined && { tabularViewsSelectedId: tabularViewsSelectedId }),
     };
     await putUser(updated);
@@ -2968,6 +3116,19 @@ app.get("/api/auth/users", requireAdmin, async (req, res) => {
     res.json(response);
   } catch (err) {
     console.error("/api/auth/users GET error", err);
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// GET /api/auth/users/directory — minimal {loginId, name} list for every user in
+// this client. Available to any authenticated user (not admin-only) so anyone can
+// pick a colleague to share a tabular view with.
+app.get("/api/auth/users/directory", async (req, res) => {
+  try {
+    const users = await listUsersByClient(req.auth.clientId);
+    res.json(users.map((u) => ({ loginId: u.loginId, name: u.name || "" })));
+  } catch (err) {
+    console.error("/api/auth/users/directory GET error", err);
     res.status(err.status || 500).json({ error: err.message });
   }
 });
