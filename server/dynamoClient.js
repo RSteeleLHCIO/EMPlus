@@ -583,3 +583,39 @@ export async function getClient(clientId) {
 export async function putClient(item) {
   await ddb.send(new PutCommand({ TableName: CLIENTS_TABLE, Item: item }));
 }
+
+// ─── Field Notes ─────────────────────────────────────────────────────────────
+// One record per (node, field) note (PK = clientId, SK = noteKey = "<nodeId>#<fieldKey>").
+// The composite sort key lets us fetch every note for one node with a single
+// begins_with query (used to populate "has a note" indicators across a whole
+// edit dialog or tabular grid) as well as a direct GetItem for one field.
+
+export const FIELD_NOTES_TABLE =
+  process.env.DYNAMODB_TABLE_FIELD_NOTES || "EMPlusFieldNotes";
+
+export const makeFieldNoteKey = (nodeId, fieldKey) => `${nodeId}#${fieldKey}`;
+
+export async function getFieldNote(clientId, noteKey) {
+  const result = await ddb.send(
+    new GetCommand({ TableName: FIELD_NOTES_TABLE, Key: { clientId, noteKey } })
+  );
+  return result.Item || null;
+}
+
+export async function putFieldNote(item) {
+  await ddb.send(new PutCommand({ TableName: FIELD_NOTES_TABLE, Item: item }));
+}
+
+export async function deleteFieldNote(clientId, noteKey) {
+  await ddb.send(
+    new DeleteCommand({ TableName: FIELD_NOTES_TABLE, Key: { clientId, noteKey } })
+  );
+}
+
+export async function queryFieldNotes(clientId) {
+  return paginatedQuery({
+    TableName: FIELD_NOTES_TABLE,
+    KeyConditionExpression: "clientId = :c",
+    ExpressionAttributeValues: { ":c": clientId },
+  });
+}

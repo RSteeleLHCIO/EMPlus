@@ -211,6 +211,176 @@ const RichTextEditor = ({ value, onChange }) => {
   );
 };
 
+// ── Field note popover — opened by right-click (or long-press) on any field ──
+// Shows the field's note (if any) with an edit pencil, or goes straight into
+// edit mode when empty. Closing any way other than the explicit Cancel button
+// (outside click, Escape, or the footer's Close/Save) commits the current
+// draft — mirroring the autosave-on-blur convention used by every inline
+// tabular cell in this app — so a stray click away never silently drops text.
+const FieldNotePopover = ({ label, note, pos, onSave, onClear, onClose }) => {
+  const ref = useRef(null);
+  const [placement, setPlacement] = useState(null);
+  const [mode, setMode] = useState(note ? "view" : "edit");
+  const [draft, setDraft] = useState(note || "");
+  const [busy, setBusy] = useState(false);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const busyRef = useRef(false);
+
+  const commitAndClose = useCallback(() => {
+    if (busyRef.current) return;
+    // Skip the round-trip entirely when there was never a note and nothing was typed.
+    if (modeRef.current === "edit" && (note || sanitizeNoteHtml(draftRef.current))) {
+      busyRef.current = true;
+      onSave(draftRef.current).finally(onClose);
+    } else {
+      onClose();
+    }
+  }, [note, onSave, onClose]);
+
+  useEffect(() => {
+    const handler = (e) => { if (ref.current && !ref.current.contains(e.target)) commitAndClose(); };
+    const onKey = (e) => { if (e.key === "Escape") commitAndClose(); };
+    document.addEventListener("mousedown", handler, true);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("mousedown", handler, true);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [commitAndClose]);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const margin = 8;
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+    const height = el.offsetHeight;
+    const width = el.offsetWidth;
+    const top = Math.max(margin, Math.min(pos.top, vh - margin - height));
+    const left = Math.max(margin, Math.min(pos.left, vw - margin - width));
+    setPlacement((prev) => (prev && prev.top === top && prev.left === left ? prev : { top, left }));
+  }, [pos.top, pos.left, mode]);
+
+  const handleSaveClick = async () => {
+    setBusy(true);
+    busyRef.current = true;
+    try {
+      await onSave(draft);
+      onClose();
+    } finally {
+      setBusy(false);
+      busyRef.current = false;
+    }
+  };
+
+  const handleClearClick = async () => {
+    setBusy(true);
+    busyRef.current = true;
+    try {
+      await onClear();
+      onClose();
+    } finally {
+      setBusy(false);
+      busyRef.current = false;
+    }
+  };
+
+  const handleCancelClick = () => {
+    if (note) {
+      setDraft(note);
+      setMode("view");
+    } else {
+      onClose();
+    }
+  };
+
+  return (
+    <div
+      ref={ref}
+      className="field-note-popover"
+      style={{
+        position: "fixed",
+        top: placement ? placement.top : pos.top,
+        left: placement ? placement.left : pos.left,
+        visibility: placement ? "visible" : "hidden",
+        zIndex: 9999,
+      }}
+      onClick={(e) => e.stopPropagation()}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <div className="field-note-popover-header">
+        <span className="field-note-popover-label">{label}</span>
+        {mode === "view" && (
+          <button type="button" className="field-note-popover-icon-btn" title="Edit note" onClick={() => setMode("edit")}>
+            <Pencil size={13} />
+          </button>
+        )}
+      </div>
+      {mode === "view" ? (
+        <div
+          className="field-note-popover-content rich-note-content"
+          dangerouslySetInnerHTML={{ __html: sanitizeNoteHtml(note) }}
+        />
+      ) : (
+        <div className="field-note-popover-editor">
+          <RichTextEditor value={draft} onChange={setDraft} />
+        </div>
+      )}
+      <div className="field-note-popover-footer">
+        {mode === "edit" ? (
+          <>
+            <Button type="button" variant="secondary" onClick={handleCancelClick} disabled={busy}>Cancel</Button>
+            <Button type="button" onClick={handleSaveClick} disabled={busy}>Save</Button>
+          </>
+        ) : (
+          <>
+            <Button type="button" variant="outline" onClick={handleClearClick} disabled={busy}>Clear note</Button>
+            <Button type="button" variant="secondary" onClick={onClose} disabled={busy}>Close</Button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+};
+
+const FIELD_NOTE_LONG_PRESS_MS = 550;
+
+// ── Field note trigger: wraps a field so right-click (or long-press) opens its note ──
+// Uses a ref-backed timer (rather than a plain closure variable) so a re-render
+// mid-gesture doesn't lose the pending long-press timeout.
+const FieldNoteTrigger = ({ hasNote, onOpen, children }) => {
+  const timerRef = useRef(null);
+  const clearLongPress = () => {
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+  };
+  return (
+    <div
+      className={`field-note-area${hasNote ? " field-note-area--has-note" : ""}`}
+      title={hasNote ? "Right-click (or press and hold) to view/edit note" : "Right-click (or press and hold) to add a note"}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onOpen({ top: e.clientY, left: e.clientX });
+      }}
+      onTouchStart={(e) => {
+        const t = e.touches?.[0];
+        if (!t) return;
+        const { clientX, clientY } = t;
+        clearLongPress();
+        timerRef.current = setTimeout(() => onOpen({ top: clientY, left: clientX }), FIELD_NOTE_LONG_PRESS_MS);
+      }}
+      onTouchMove={clearLongPress}
+      onTouchEnd={clearLongPress}
+      onTouchCancel={clearLongPress}
+    >
+      {children}
+    </div>
+  );
+};
+
 // ── Phone input: formats for display, normalises to E.164 on blur ─────────────────
 const PhoneInputRow = ({ value, onCommit, style }) => {
   const [raw, setRaw] = React.useState(() => formatPhone(value));
@@ -2124,6 +2294,21 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
   const [quickViewOwnershipTimeline, setQuickViewOwnershipTimeline] = useState([]);
 
   const [dataDictionary, setDataDictionary] = useState([]);
+
+  // ── Per-field notes (right-click any field) ─────────────────────────────
+  // Loaded once per client, alongside the data dictionary — see loadFieldNotes.
+  const [fieldNotes, setFieldNotes] = useState([]);
+  const fieldNotesMap = useMemo(() => {
+    const m = new Map();
+    for (const n of fieldNotes) m.set(`${n.nodeId}#${n.fieldKey}`, n.note);
+    return m;
+  }, [fieldNotes]);
+  const getFieldNoteFor = useCallback(
+    (nodeId, fieldKey) => fieldNotesMap.get(`${nodeId}#${fieldKey}`) || "",
+    [fieldNotesMap]
+  );
+  const [fieldNotePopover, setFieldNotePopover] = useState(null); // { nodeId, fieldKey, label, pos }
+
   const emptyDdDraft = { prompt: "", dataType: "string", appliesTo: ["entity", "person"], multiValue: false, validValuesText: "", phoneTypesText: "", showInStats: false };
   const [ddEntryDraft, setDdEntryDraft] = useState(emptyDdDraft);
   const [ddEntryId, setDdEntryId] = useState(null);
@@ -3016,6 +3201,36 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     } catch {
       setDataDictionary([]);
     }
+  };
+
+  const loadFieldNotes = async () => {
+    try {
+      const data = await apiRequest("/api/field-notes");
+      setFieldNotes(Array.isArray(data) ? data : []);
+    } catch {
+      setFieldNotes([]);
+    }
+  };
+
+  // Persists a field note (deleting it server-side if blank) and updates local
+  // state optimistically so every open indicator/popover reflects it immediately.
+  const saveFieldNote = async (nodeId, fieldKey, noteHtml) => {
+    const clean = sanitizeNoteHtml(noteHtml);
+    const saved = await apiRequest(`/api/field-notes/${encodeURIComponent(nodeId)}/${encodeURIComponent(fieldKey)}`, {
+      method: "PUT",
+      body: JSON.stringify({ note: clean }),
+    });
+    setFieldNotes((prev) => {
+      const next = prev.filter((n) => !(n.nodeId === nodeId && n.fieldKey === fieldKey));
+      if (saved.note) next.push(saved);
+      return next;
+    });
+    return saved.note || "";
+  };
+
+  const clearFieldNote = async (nodeId, fieldKey) => {
+    await apiRequest(`/api/field-notes/${encodeURIComponent(nodeId)}/${encodeURIComponent(fieldKey)}`, { method: "DELETE" });
+    setFieldNotes((prev) => prev.filter((n) => !(n.nodeId === nodeId && n.fieldKey === fieldKey)));
   };
 
   const openNewDdEntry = () => {
@@ -5250,6 +5465,28 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     : null;
   const withVersionChangeHighlight = (_key, _label, element) => element;
 
+  // Wraps any rendered field (form-row, tabular <td> content, custom field widget, …)
+  // so it can be right-clicked (or long-pressed on touch) to open the field-note
+  // popover. A plain wrapping <div> is used — rather than cloning props onto the
+  // field itself — since arbitrary field widgets (NodeImageField, DD link/file
+  // fields, plain strings for read-only cells, …) don't reliably forward unknown
+  // props to their own root DOM node, but a wrapper div always works.
+  const withFieldNote = (nodeId, fieldKey, label, content) => {
+    if (!nodeId || !fieldKey || content == null || content === false) return content;
+    const note = getFieldNoteFor(nodeId, fieldKey);
+    return (
+      <FieldNoteTrigger
+        nodeId={nodeId}
+        fieldKey={fieldKey}
+        label={label}
+        hasNote={!!note}
+        onOpen={(pos) => setFieldNotePopover({ nodeId, fieldKey, label, pos })}
+      >
+        {content}
+      </FieldNoteTrigger>
+    );
+  };
+
   useEffect(() => {
     const rel = ownerships.find((r) => r.id === editOwnershipId);
     if (rel) {
@@ -5447,6 +5684,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     if (apiBase) {
       loadDirectory({ isActive: () => active });
       loadDataDictionary();
+      loadFieldNotes();
       // Load persisted homeScreen from user record (overrides localStorage)
       apiRequest("/api/auth/me").then((data) => {
         if (!active) return;
@@ -7450,6 +7688,20 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                                       });
                                     }
                                   }
+                                  // Field notes: right-click (or long-press) any data-bearing cell to
+                                  // add/view a note scoped to this node+field. Skipped for pseudo-columns
+                                  // (status/actions), unsaved new rows (no node id yet), and cells that
+                                  // don't apply to this row's kind (rendered as a plain "-").
+                                  if (
+                                    !row.isNew && rowNode?.id
+                                    && column.key !== "status" && column.key !== "actions"
+                                    && !String(nextCell.props.className || "").includes("tabular-na")
+                                  ) {
+                                    const noteFieldKey = column.field ? column.field.fieldId : column.key;
+                                    nextCell = React.cloneElement(nextCell, {
+                                      children: withFieldNote(rowNode.id, noteFieldKey, column.label, nextCell.props.children),
+                                    });
+                                  }
                                   if (colIdx === 0 && !row.isNew) {
                                     const rowNotes = String(rowNode.notes || "").trim();
                                     nextCell = React.cloneElement(nextCell, {
@@ -9260,7 +9512,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                 >
                 <div className="form-grid">
                   {/* Name — always first, system field */}
-                  {withVersionChangeHighlight("name", "Name", (
+                  {withFieldNote(editNodeId, "name", "Name", withVersionChangeHighlight("name", "Name", (
                   <div className="form-row">
                     <label className="form-label">Name</label>
                     <input
@@ -9274,9 +9526,9 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                       data-lpignore="true"
                     />
                   </div>
-                  ))}
+                  )))}
                   {/* Notes — always second, system field */}
-                  {withVersionChangeHighlight("notes", "Notes", (
+                  {withFieldNote(editNodeId, "notes", "Notes", withVersionChangeHighlight("notes", "Notes", (
                   <div className="form-row">
                     <label className="form-label">Notes</label>
                     <textarea
@@ -9286,9 +9538,9 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                       onChange={(e) => setNodeDraft((prev) => ({ ...prev, notes: e.target.value }))}
                     />
                   </div>
-                  ))}
+                  )))}
                   {/* Photo / Logo — built-in system field */}
-                  {withVersionChangeHighlight(nodeDraft.kind === "person" ? "photo" : "logo", nodeDraft.kind === "person" ? "Photo" : "Logo", (
+                  {withFieldNote(editNodeId, nodeDraft.kind === "person" ? "photo" : "logo", nodeDraft.kind === "person" ? "Photo" : "Logo", withVersionChangeHighlight(nodeDraft.kind === "person" ? "photo" : "logo", nodeDraft.kind === "person" ? "Photo" : "Logo", (
                   <NodeImageField
                     kind={nodeDraft.kind}
                     value={nodeDraft.kind === "person" ? nodeDraft.photo : nodeDraft.logo}
@@ -9296,9 +9548,9 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                     apiBase={apiBase}
                     token={token}
                   />
-                  ))}
+                  )))}
                   {/* Built-in contact fields */}
-                  {withVersionChangeHighlight("address", "Address", (
+                  {withFieldNote(editNodeId, "address", "Address", withVersionChangeHighlight("address", "Address", (
                   <div className="form-row">
                     <label className="form-label">Address</label>
                     <input
@@ -9310,8 +9562,8 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                       data-lpignore="true"
                     />
                   </div>
-                  ))}
-                  {withVersionChangeHighlight("workPhone", "Primary Phone", (
+                  )))}
+                  {withFieldNote(editNodeId, "workPhone", "Primary Phone", withVersionChangeHighlight("workPhone", "Primary Phone", (
                   <div className="form-row">
                     <label className="form-label">Primary Phone</label>
                     <PhoneInputRow
@@ -9319,8 +9571,8 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                       onCommit={(val) => setNodeDraft((prev) => ({ ...prev, workPhone: val }))}
                     />
                   </div>
-                  ))}
-                  {nodeDraft.kind === "person" && withVersionChangeHighlight("cellPhone", "Cell Phone", (
+                  )))}
+                  {nodeDraft.kind === "person" && withFieldNote(editNodeId, "cellPhone", "Cell Phone", withVersionChangeHighlight("cellPhone", "Cell Phone", (
                     <div className="form-row">
                       <label className="form-label">Cell Phone</label>
                       <PhoneInputRow
@@ -9328,8 +9580,8 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                         onCommit={(val) => setNodeDraft((prev) => ({ ...prev, cellPhone: val }))}
                       />
                     </div>
-                  ))}
-                  {nodeDraft.kind === "person" && withVersionChangeHighlight("emails", "e-Mail", (
+                  )))}
+                  {nodeDraft.kind === "person" && withFieldNote(editNodeId, "emails", "e-Mail", withVersionChangeHighlight("emails", "e-Mail", (
                     <div className="form-row">
                       <label className="form-label">e-Mail</label>
                       <input
@@ -9341,8 +9593,8 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                         data-lpignore="true"
                       />
                     </div>
-                  ))}
-                  {nodeDraft.kind === "entity" && withVersionChangeHighlight("taxId", "Tax ID", (
+                  )))}
+                  {nodeDraft.kind === "entity" && withFieldNote(editNodeId, "taxId", "Tax ID", withVersionChangeHighlight("taxId", "Tax ID", (
                     <div className="form-row">
                       <label className="form-label">Tax ID</label>
                       <input
@@ -9354,13 +9606,13 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                         data-lpignore="true"
                       />
                     </div>
-                  ))}
+                  )))}
                   {[...dataDictionary, ENTITY_OWNERSHIP_SUMMARY_FIELD]
                     .filter((f) => normalizeAppliesTo(f.appliesTo).includes(nodeDraft.kind))
                     .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
                     .map((field) => (
                       <React.Fragment key={field.fieldId}>
-                        {withVersionChangeHighlight(`cf:${field.fieldId}`, field.prompt || field.fieldId, renderDdField(
+                        {withFieldNote(editNodeId, field.fieldId, field.prompt || field.fieldId, withVersionChangeHighlight(`cf:${field.fieldId}`, field.prompt || field.fieldId, renderDdField(
                           field,
                           nodeDraft.customFields?.[field.fieldId],
                           (val) => setNodeDraft((prev) => ({ ...prev, customFields: { ...prev.customFields, [field.fieldId]: val } })),
@@ -9369,7 +9621,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                             ownershipTimeline: nodeDraft.kind === "entity" ? editNodeOwnershipTimeline : [],
                             onOwnershipClick: (id) => { setPrevDialog(openDialog); openOwnerEditor(id); },
                           }
-                        ))}
+                        )))}
                       </React.Fragment>
                     ))
                   }
@@ -10988,6 +11240,17 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
             </Button>
           </div>
         </aside>
+      )}
+
+      {fieldNotePopover && (
+        <FieldNotePopover
+          label={fieldNotePopover.label}
+          note={getFieldNoteFor(fieldNotePopover.nodeId, fieldNotePopover.fieldKey)}
+          pos={fieldNotePopover.pos}
+          onSave={(html) => saveFieldNote(fieldNotePopover.nodeId, fieldNotePopover.fieldKey, html)}
+          onClear={() => clearFieldNote(fieldNotePopover.nodeId, fieldNotePopover.fieldKey)}
+          onClose={() => setFieldNotePopover(null)}
+        />
       )}
     </div>
   );

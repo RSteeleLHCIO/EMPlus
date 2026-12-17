@@ -48,6 +48,11 @@ import {
   querySharedViews,
   getClient,
   putClient,
+  getFieldNote,
+  putFieldNote,
+  deleteFieldNote,
+  queryFieldNotes,
+  makeFieldNoteKey,
 } from "./dynamoClient.js";
 import {
   getUser,
@@ -2187,6 +2192,87 @@ app.get("/api/nodes/:id/history", async (req, res) => {
     res.json({ nodeId, versions });
   } catch (err) {
     console.error("/api/nodes/:id/history error", err);
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// ─── Per-field notes ────────────────────────────────────────────────────────
+// A note attached to one (node, field) pair, accessed in the client by
+// right-clicking the field. Visibility/edit rights follow the record itself —
+// no separate sharing model, unlike the per-view notes above — so these routes
+// only need the standard clientId scoping every other node route already uses.
+
+// GET /api/field-notes — every field note in this client, used to populate
+// "has a note" indicators across the edit dialog and tabular grid in one call
+// (field notes are a sparse, relatively small dataset, like the shared views above).
+app.get("/api/field-notes", async (req, res) => {
+  try {
+    const client = req.auth.clientId;
+    const items = await queryFieldNotes(client);
+    res.json(items.map((item) => ({
+      nodeId: item.nodeId,
+      fieldKey: item.fieldKey,
+      note: item.note || "",
+      updatedAt: item.updatedAt || null,
+      updatedBy: item.updatedBy || null,
+    })));
+  } catch (err) {
+    console.error("/api/field-notes GET error", err);
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// PUT /api/field-notes/:nodeId/:fieldKey — upsert a note. An empty/blank note
+// deletes the row instead of storing an empty string, so the table only ever
+// holds fields that actually have something written on them.
+app.put("/api/field-notes/:nodeId/:fieldKey", async (req, res) => {
+  try {
+    const client = req.auth.clientId;
+    const nodeId = normalizeClientId(client, req.params.nodeId);
+    const { fieldKey } = req.params;
+    if (!nodeId || !fieldKey) {
+      return res.status(400).json({ error: "nodeId and fieldKey are required" });
+    }
+    const noteKey = makeFieldNoteKey(nodeId, fieldKey);
+    // The server only type/length-guards this HTML; the browser client is the sole
+    // renderer and runs every note through DOMPurify (on load and before every
+    // save) — see sanitizeNoteHtml in EntityApp.jsx for the authoritative sanitizer.
+    const note = typeof req.body?.note === "string" ? req.body.note.slice(0, 20000).trim() : "";
+    if (!note) {
+      await deleteFieldNote(client, noteKey);
+      return res.json({ nodeId, fieldKey, note: "" });
+    }
+    const existing = await getFieldNote(client, noteKey);
+    const now = new Date().toISOString();
+    const item = {
+      clientId: client,
+      noteKey,
+      nodeId,
+      fieldKey,
+      note,
+      createdBy: existing?.createdBy || req.auth.loginId,
+      createdAt: existing?.createdAt || now,
+      updatedBy: req.auth.loginId,
+      updatedAt: now,
+    };
+    await putFieldNote(item);
+    res.json({ nodeId, fieldKey, note, updatedAt: now, updatedBy: req.auth.loginId });
+  } catch (err) {
+    console.error("/api/field-notes PUT error", err);
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// DELETE /api/field-notes/:nodeId/:fieldKey — explicitly clear a note.
+app.delete("/api/field-notes/:nodeId/:fieldKey", async (req, res) => {
+  try {
+    const client = req.auth.clientId;
+    const nodeId = normalizeClientId(client, req.params.nodeId);
+    const { fieldKey } = req.params;
+    await deleteFieldNote(client, makeFieldNoteKey(nodeId, fieldKey));
+    res.json({ nodeId, fieldKey });
+  } catch (err) {
+    console.error("/api/field-notes DELETE error", err);
     res.status(err.status || 500).json({ error: err.message });
   }
 });

@@ -1568,6 +1568,93 @@ input.tabular-meta-select[type="date"] {
     outline-offset: -1px;
 }
 
+/* ── Per-field notes — right-click (or long-press) any field ──────────── */
+/* Wraps a form-row or tabular cell purely as an event-handling hit area — it
+   carries no background of its own, so the containing box (form-row /
+   tabular <td>) stays free for the separate per-view+row highlight-color
+   feature. Only the field's own entry control (the actual input/select) is
+   tinted amber, reusing the palette from .tabular-edit-btn--has-notes. */
+.field-note-area {
+    position: relative;
+}
+.field-note-area--has-note .form-input,
+.field-note-area--has-note .form-select,
+.field-note-area--has-note .tabular-cell-input {
+    background-color: #fef3c7;
+    border-color: #fcd34d;
+}
+td .field-note-area {
+    display: block;
+    margin: -6px -8px;
+    padding: 6px 8px;
+}
+.field-note-popover {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    background: #fff;
+    border: 1px solid #d1d5db;
+    border-radius: 8px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.14);
+    padding: 10px 12px;
+    width: min(360px, 90vw);
+    max-height: min(420px, 80vh);
+}
+.field-note-popover-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+}
+.field-note-popover-label {
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #6b7280;
+}
+.field-note-popover-icon-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    background: none;
+    border: none;
+    border-radius: 4px;
+    color: #64748b;
+    cursor: pointer;
+}
+.field-note-popover-icon-btn:hover {
+    background: #f1f5f9;
+    color: #0f172a;
+}
+.field-note-popover-content {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    font-size: 13px;
+    line-height: 1.4;
+    color: #1f2937;
+    min-height: 24px;
+}
+.field-note-popover-editor {
+    flex: 1 1 auto;
+    min-height: 160px;
+    display: flex;
+}
+.field-note-popover-editor .rich-text-editable {
+    min-height: 140px;
+}
+.field-note-popover-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
 /* ── Column width override input in view editor rows ─────────────────── */
 .tabular-col-checkbox {
     flex-shrink: 0;
