@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as XLSX from "xlsx";
+import DOMPurify from "dompurify";
 import { Card, CardContent } from "./components/ui/card";
 import { Button } from "./components/ui/button";
-import { Link, Users, Building2, Plus, Pencil, Trash2, ChevronRight, ChevronDown, ChevronsDown, ChevronsUp, Upload, X, Search, Settings, LogOut, GitFork, LayoutList, Home, Download, BookOpen, User, UserPlus, Loader2, Crosshair, Filter, FileSpreadsheet, Save, FilePlus, Clock } from "lucide-react";
+import { Link, Users, Building2, Plus, Pencil, Trash2, ChevronRight, ChevronDown, ChevronsDown, ChevronsUp, Upload, X, Search, Settings, LogOut, GitFork, LayoutList, Home, Download, BookOpen, User, UserPlus, Loader2, Crosshair, Filter, FileSpreadsheet, Save, FilePlus, Clock, Bold, Italic, Underline, List, ListOrdered, Link2, Eraser, Baseline } from "lucide-react";
 import { generateEntityPdf, generateEntityBook, generateEntityBookInterleaved, estimatePosterPageCount, generateOrgChartPoster } from "./utils/generateEntityPdf";
 import ExportDialog from "./components/ExportDialog";
 import { normalizePhone, formatPhone, normalizeDateInput } from "./utils/helpers";
@@ -76,6 +77,139 @@ const dataTypeToHtmlInput = (dt) => {
 // empty tabular grid cell. This appends a class (hidden via CSS, except while
 // focused) so the cell reads as blank instead.
 const emptyDateCellClass = (value) => (value ? "" : " tabular-cell-input--empty-date");
+
+// ── Tabular view note — rich text sanitization ────────────────────────────
+// Notes are plain user-authored HTML (from the RichTextEditor below) stored on a
+// shared view and rendered for every viewer with access to it, so every render
+// path (and every save) must run through this single sanitizer. Registering the
+// link-safety hook once at module load (rather than inside the function) avoids
+// re-registering it on every call.
+const NOTE_ALLOWED_TAGS = ["b", "strong", "i", "em", "u", "s", "strike", "p", "div", "br", "ul", "ol", "li", "a", "span", "font"];
+const NOTE_ALLOWED_ATTR = ["href", "target", "rel", "color"];
+const NOTE_MAX_LENGTH = 20000;
+DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+  if (node.tagName === "A") {
+    node.setAttribute("target", "_blank");
+    node.setAttribute("rel", "noopener noreferrer");
+  }
+});
+const sanitizeNoteHtml = (html) => {
+  if (!html || typeof html !== "string") return "";
+  const clean = DOMPurify.sanitize(html, { ALLOWED_TAGS: NOTE_ALLOWED_TAGS, ALLOWED_ATTR: NOTE_ALLOWED_ATTR }).trim();
+  return clean.slice(0, NOTE_MAX_LENGTH);
+};
+
+// ── Rich text editor — used to edit a tabular view's note ─────────────────
+// A small contentEditable-based editor (no external WYSIWYG dependency). The
+// editable div's innerHTML is only synced from `value` when it changes
+// *externally* (e.g. opening the editor, or switching views) — never on every
+// keystroke — so typing doesn't fight the caret position.
+const RICH_TEXT_COMMANDS = [
+  { cmd: "bold", icon: Bold, title: "Bold" },
+  { cmd: "italic", icon: Italic, title: "Italic" },
+  { cmd: "underline", icon: Underline, title: "Underline" },
+  { cmd: "insertUnorderedList", icon: List, title: "Bulleted list" },
+  { cmd: "insertOrderedList", icon: ListOrdered, title: "Numbered list" },
+];
+const RichTextEditor = ({ value, onChange }) => {
+  const editorRef = useRef(null);
+  const lastSyncedValue = useRef(null);
+  // Clicking the native color input moves focus away from the editable div,
+  // which can lose the user's text selection before the color is picked. We
+  // continuously snapshot the current selection (if it's inside the editor)
+  // and restore it right before applying the color.
+  const savedRangeRef = useRef(null);
+
+  useEffect(() => {
+    if (editorRef.current && value !== lastSyncedValue.current) {
+      editorRef.current.innerHTML = value || "";
+      lastSyncedValue.current = value || "";
+    }
+  }, [value]);
+
+  useEffect(() => {
+    // Prefer semantic tags (<b>, <i>, …) over inline style attributes, since
+    // the latter are stripped by sanitizeNoteHtml's attribute allowlist.
+    try { document.execCommand("styleWithCSS", false, false); } catch { /* unsupported in some browsers; harmless */ }
+  }, []);
+
+  const emitChange = () => {
+    const html = editorRef.current?.innerHTML || "";
+    lastSyncedValue.current = html;
+    onChange(html);
+  };
+
+  const runCommand = (cmd, arg) => {
+    editorRef.current?.focus();
+    document.execCommand(cmd, false, arg);
+    emitChange();
+  };
+
+  const insertLink = () => {
+    const url = window.prompt("Link URL:", "https://");
+    if (!url) return;
+    runCommand("createLink", url);
+  };
+
+  const saveSelection = () => {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && editorRef.current?.contains(sel.anchorNode)) {
+      savedRangeRef.current = sel.getRangeAt(0).cloneRange();
+    }
+  };
+
+  const applyColor = (color) => {
+    editorRef.current?.focus();
+    const sel = window.getSelection();
+    if (savedRangeRef.current && sel) {
+      sel.removeAllRanges();
+      sel.addRange(savedRangeRef.current);
+    }
+    document.execCommand("foreColor", false, color);
+    emitChange();
+  };
+
+  return (
+    <div className="rich-text-editor">
+      <div className="rich-text-toolbar">
+        {RICH_TEXT_COMMANDS.map(({ cmd, icon: Icon, title }) => (
+          <button key={cmd} type="button" className="rich-text-toolbar-btn" title={title}
+            onMouseDown={(e) => e.preventDefault()} onClick={() => runCommand(cmd)}>
+            <Icon size={14} />
+          </button>
+        ))}
+        <label className="rich-text-toolbar-btn rich-text-color-btn" title="Text color">
+          <Baseline size={14} />
+          <input
+            type="color"
+            className="rich-text-color-input"
+            tabIndex={-1}
+            aria-label="Text color"
+            onChange={(e) => applyColor(e.target.value)}
+          />
+        </label>
+        <button type="button" className="rich-text-toolbar-btn" title="Insert link"
+          onMouseDown={(e) => e.preventDefault()} onClick={insertLink}>
+          <Link2 size={14} />
+        </button>
+        <button type="button" className="rich-text-toolbar-btn" title="Clear formatting"
+          onMouseDown={(e) => e.preventDefault()} onClick={() => runCommand("removeFormat")}>
+          <Eraser size={14} />
+        </button>
+      </div>
+      <div
+        ref={editorRef}
+        className="rich-text-editable rich-note-content"
+        contentEditable
+        suppressContentEditableWarning
+        onInput={emitChange}
+        onBlur={emitChange}
+        onMouseUp={saveSelection}
+        onKeyUp={saveSelection}
+      />
+    </div>
+  );
+};
 
 // ── Phone input: formats for display, normalises to E.164 on blur ─────────────────
 const PhoneInputRow = ({ value, onCommit, style }) => {
@@ -1787,6 +1921,10 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
   const [tabularShareAddUser, setTabularShareAddUser] = useState("");
   const [tabularShareAddAuthority, setTabularShareAddAuthority] = useState("view");
   const [tabularShareError, setTabularShareError] = useState("");
+  // ── Note editor popup (rich text), and the main-grid note row's expand state ──
+  const [tabularNoteEditorOpen, setTabularNoteEditorOpen] = useState(false);
+  const [tabularNoteExpanded, setTabularNoteExpanded] = useState(false);
+  const tabularNoteEditorOriginalRef = useRef("");
 
   // ── Tabular sub-mode (nodes vs ownerships) ────────────────────────────────
   const [tabularSubMode, setTabularSubMode] = useState("entities"); // "entities" | "persons" | "ownerships"
@@ -2200,9 +2338,13 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     // access level on it (server-computed — kept here only so the UI can gate
     // Save/Delete/Sharing controls; it's ignored by the server on write).
     const authorities = sanitizeDraftAuthorities(view.authorities) || undefined;
+    // Sanitized here — the single funnel both views loaded from the server and
+    // drafts about to be saved pass through — so no unsafe HTML can reach the
+    // DOM regardless of how it got into the stored record.
+    const note = sanitizeNoteHtml(view.note);
     return {
       id, name, nodeKind: view.nodeKind || null, columnOrder: visibleOrder, sort, filters, columnWidths,
-      authorities,
+      authorities, note,
       myAuthority: view.myAuthority || undefined,
     };
   }, []);
@@ -3540,6 +3682,12 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     setSelectedTabularViewId(effectiveSelectedTabularViewId);
   }, [currentTabularNodeKind, effectiveSelectedTabularViewId, selectedTabularViewId]);
 
+  // Collapse the note row back down whenever the selected view changes, rather
+  // than carrying an expanded state over to an unrelated view's note.
+  useEffect(() => {
+    setTabularNoteExpanded(false);
+  }, [effectiveSelectedTabularViewId]);
+
   const activeTabularView = useMemo(() => {
     if (effectiveSelectedTabularViewId === DEFAULT_TABULAR_VIEW_ID) {
       return {
@@ -3585,6 +3733,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       filters: { ...tabularFilters },
       columnWidths: { ...(activeTabularView.columnWidths || {}) },
       authorities: activeTabularView.authorities ? activeTabularView.authorities.map((e) => ({ ...e })) : undefined,
+      note: activeTabularView.note || "",
     };
     setTabularViewDraft(baselineDraft);
     setTabularDraftFilterKey(null);
@@ -3644,6 +3793,23 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     });
   }, []);
 
+  // ── Note editor popup: edits tabularViewDraft.note live (via onChange below),
+  // so a "Cancel" needs to restore whatever it was when the popup was opened.
+  const openTabularNoteEditor = useCallback(() => {
+    tabularNoteEditorOriginalRef.current = tabularViewDraft.note || "";
+    setTabularNoteEditorOpen(true);
+  }, [tabularViewDraft.note]);
+  const cancelTabularNoteEditor = useCallback(() => {
+    setTabularViewDraft((prev) => ({ ...prev, note: tabularNoteEditorOriginalRef.current }));
+    setTabularNoteEditorOpen(false);
+  }, []);
+  const doneTabularNoteEditor = useCallback(() => {
+    setTabularNoteEditorOpen(false);
+  }, []);
+  const clearTabularViewNote = useCallback(() => {
+    setTabularViewDraft((prev) => ({ ...prev, note: "" }));
+  }, []);
+
   const tabularViewDraftBaselineRef = useRef("");
   const [tabularViewDiscardPromptOpen, setTabularViewDiscardPromptOpen] = useState(false);
   const closeTabularViewDialog = useCallback(() => {
@@ -3653,14 +3819,14 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
   }, []);
   // Close / Escape / click-outside: warn first if the draft differs from what was opened.
   const requestCloseTabularViewDialog = useCallback(() => {
-    // A nested prompt (this one, Save As New, Delete) owns Escape while it's open.
-    if (tabularViewDiscardPromptOpen || tabularSaveAsNewOpen || tabularDeleteConfirmOpen) return;
+    // A nested prompt (this one, Save As New, Delete, Note editor) owns Escape while it's open.
+    if (tabularViewDiscardPromptOpen || tabularSaveAsNewOpen || tabularDeleteConfirmOpen || tabularNoteEditorOpen) return;
     if (JSON.stringify(tabularViewDraft) !== tabularViewDraftBaselineRef.current) {
       setTabularViewDiscardPromptOpen(true);
       return;
     }
     closeTabularViewDialog();
-  }, [closeTabularViewDialog, tabularViewDraft, tabularViewDiscardPromptOpen, tabularSaveAsNewOpen, tabularDeleteConfirmOpen]);
+  }, [closeTabularViewDialog, tabularViewDraft, tabularViewDiscardPromptOpen, tabularSaveAsNewOpen, tabularDeleteConfirmOpen, tabularNoteEditorOpen]);
 
   const handleTabularDragDrop = useCallback((dragKey, dropKey) => {
     if (!dragKey || !dropKey || dragKey === dropKey) return;
@@ -7194,6 +7360,23 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                   </div>
                 </div>
 
+                {activeTabularView.note && (
+                  <div className="tabular-note-row">
+                    <div
+                      className={`tabular-note-body rich-note-content${tabularNoteExpanded ? " tabular-note-body--expanded" : ""}`}
+                      dangerouslySetInnerHTML={{ __html: sanitizeNoteHtml(activeTabularView.note) }}
+                    />
+                    <button
+                      type="button"
+                      className="tabular-note-toggle"
+                      title={tabularNoteExpanded ? "Collapse note" : "Expand note"}
+                      onClick={() => setTabularNoteExpanded((e) => !e)}
+                    >
+                      {tabularNoteExpanded ? <ChevronsUp size={14} /> : <ChevronsDown size={14} />}
+                    </button>
+                  </div>
+                )}
+
                 <Card className="tabular-card">
                   <CardContent style={{ padding: 0 }}>
                     <div className="tabular-wrap">
@@ -7395,6 +7578,25 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                             </div>
                           )}
                         </div>
+                        <div className="tabular-view-meta-section">
+                          <div className="tabular-view-meta-row" style={{ alignItems: "flex-start" }}>
+                            <span className="tabular-view-label">Note:</span>
+                            {tabularViewDraft.note ? (
+                              <div
+                                className="tabular-note-draft-preview rich-note-content"
+                                dangerouslySetInnerHTML={{ __html: sanitizeNoteHtml(tabularViewDraft.note) }}
+                              />
+                            ) : (
+                              <span style={{ fontSize: 12, color: "#94a3b8" }}>No note</span>
+                            )}
+                            <button type="button" className="tabular-toolbar-icon-btn" title="Edit note" onClick={openTabularNoteEditor}>
+                              <Pencil size={14} />
+                            </button>
+                            {tabularViewDraft.note && (
+                              <button type="button" className="tabular-meta-clear" onClick={clearTabularViewNote}>Clear</button>
+                            )}
+                          </div>
+                        </div>
                         {activeTabularView.id !== DEFAULT_TABULAR_VIEW_ID && (
                           <div className="tabular-view-meta-section">
                             <div className="tabular-view-meta-row" style={{ alignItems: "flex-start" }}>
@@ -7582,6 +7784,26 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                           <Button type="button" variant="outline" onClick={saveTabularViewAsNew}>Save As New…</Button>
                           <Button type="button" variant="secondary" onClick={requestCloseTabularViewDialog}>Close</Button>
                         </div>
+                      </DialogFooter>
+                    </DialogContent>
+                  </Dialog>
+                )}
+
+                {tabularViewDialogOpen && tabularNoteEditorOpen && (
+                  <Dialog open onOpenChange={cancelTabularNoteEditor}>
+                    <DialogContent className="dialog-content--tall" style={{ width: "min(640px, 92vw)", maxWidth: "none" }}>
+                      <DialogHeader>
+                        <DialogTitle>Edit Note</DialogTitle>
+                      </DialogHeader>
+                      <div className="dialog-body">
+                        <RichTextEditor
+                          value={tabularViewDraft.note || ""}
+                          onChange={(html) => setTabularViewDraft((prev) => ({ ...prev, note: html }))}
+                        />
+                      </div>
+                      <DialogFooter>
+                        <Button type="button" variant="secondary" onClick={cancelTabularNoteEditor}>Cancel</Button>
+                        <Button type="button" onClick={doneTabularNoteEditor}>Done</Button>
                       </DialogFooter>
                     </DialogContent>
                   </Dialog>

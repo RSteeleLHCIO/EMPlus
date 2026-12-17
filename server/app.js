@@ -2967,7 +2967,7 @@ app.put("/api/tabular-views/:viewId", async (req, res) => {
     const { viewId } = req.params;
     const me = await getUser(req.auth.loginId);
     const role = me?.role || "user";
-    const { name, nodeKind, columnOrder, columnWidths, sort, filters, authorities } = req.body || {};
+    const { name, nodeKind, columnOrder, columnWidths, sort, filters, authorities, note } = req.body || {};
     if (!name || !String(name).trim()) {
       return res.status(400).json({ error: "name is required" });
     }
@@ -3009,6 +3009,10 @@ app.put("/api/tabular-views/:viewId", async (req, res) => {
       sort: (sort?.key && (sort.dir === "asc" || sort.dir === "desc")) ? { key: sort.key, dir: sort.dir } : null,
       filters: (filters && typeof filters === "object") ? filters : {},
       authorities: nextAuthorities,
+      // The server only type/length-guards the note's HTML; the browser client is
+      // the sole renderer of this content, and it runs every view (on load *and*
+      // before every save) through DOMPurify — that's the authoritative sanitizer.
+      note: typeof note === "string" ? note.slice(0, 20000) : (existing?.note || ""),
       createdBy: existing?.createdBy || req.auth.loginId,
       createdAt: existing?.createdAt || now,
       updatedAt: now,

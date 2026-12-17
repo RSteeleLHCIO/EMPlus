@@ -1427,6 +1427,147 @@ input.tabular-meta-select[type="date"] {
 }
 .tabular-share-chip-x:hover { color: #ef4444; }
 
+/* ── Tabular view note — shared rich-text content resets ──────────────── */
+/* Applied to every place the note's sanitized HTML is rendered (the main grid
+   row, the dialog's inline preview, and the rich text editor itself) so
+   paragraphs/lists don't carry excess default browser margins. */
+.rich-note-content p { margin: 0 0 6px; }
+.rich-note-content p:last-child { margin-bottom: 0; }
+.rich-note-content ul, .rich-note-content ol { margin: 0 0 6px 20px; padding: 0; }
+.rich-note-content ul:last-child, .rich-note-content ol:last-child { margin-bottom: 0; }
+
+/* ── Note row — shown between the view toolbar and the table itself ───── */
+.tabular-note-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 12px;
+    background: #fffdf3;
+    border: 1px solid #f3e8c7;
+    border-radius: 8px;
+    font-size: 13px;
+    line-height: 1.4;
+    color: #374151;
+}
+.tabular-note-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
+}
+.tabular-note-body--expanded {
+    display: block;
+    -webkit-line-clamp: unset;
+    line-clamp: unset;
+}
+.tabular-note-toggle {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    background: transparent;
+    color: #92754f;
+    cursor: pointer;
+    padding: 2px;
+    border-radius: 4px;
+}
+.tabular-note-toggle:hover {
+    background: #f3e8c7;
+    color: #1e293b;
+}
+
+/* ── Note preview line inside the Customize View dialog ────────────────── */
+.tabular-note-draft-preview {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 12px;
+    color: #334155;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
+}
+
+/* ── Rich text editor popup (used to edit a tabular view's note) ──────── */
+.rich-text-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    height: 100%;
+    min-height: 0;
+}
+.rich-text-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+.rich-text-toolbar-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    background: #fff;
+    color: #374151;
+    border: 1px solid #d1d5db;
+    border-radius: 6px;
+    cursor: pointer;
+}
+.rich-text-toolbar-btn:hover {
+    background: #f1f5f9;
+    border-color: #94a3b8;
+    color: #111827;
+}
+.rich-text-color-btn {
+    position: relative;
+    overflow: hidden;
+}
+.rich-text-color-btn::after {
+    content: "";
+    position: absolute;
+    left: 5px;
+    right: 5px;
+    bottom: 3px;
+    height: 2px;
+    border-radius: 1px;
+    background: linear-gradient(90deg, #e03131, #f08c00, #2f9e44, #1971c2, #9c36b5);
+    pointer-events: none;
+}
+.rich-text-color-input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+}
+.rich-text-editable {
+    flex: 1 1 auto;
+    min-height: 260px;
+    overflow-y: auto;
+    border: 1px solid #d1d5db;
+    border-radius: 6px;
+    padding: 10px 12px;
+    font: inherit;
+    font-size: 13px;
+    line-height: 1.4;
+    color: #1f2937;
+    background: #fff;
+}
+.rich-text-editable:focus {
+    outline: 2px solid #93c5fd;
+    outline-offset: -1px;
+}
+
 /* ── Column width override input in view editor rows ─────────────────── */
 .tabular-col-checkbox {
     flex-shrink: 0;
