@@ -785,6 +785,13 @@ input[type="text"] {
     border-color: #e5e7eb;
 }
 
+/* An empty <input type="date"> shows a native "mm/dd/yyyy" prompt in its segments;
+   that's a useful typing guide while actively editing, but just visual noise for
+   an at-rest empty tabular cell, so hide it except while focused. */
+.tabular-cell-input--empty-date:not(:focus)::-webkit-datetime-edit-fields-wrapper {
+    color: transparent;
+}
+
 .tabular-cell-ro {
     display: block;
     font-size: 13px;

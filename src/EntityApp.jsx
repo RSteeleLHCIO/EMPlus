@@ -71,6 +71,12 @@ const dataTypeToHtmlInput = (dt) => {
   }
 };
 
+// A native <input type="date"> shows a "mm/dd/yyyy" prompt in its segments when
+// empty — useful while actively typing, but just visual noise for an at-rest
+// empty tabular grid cell. This appends a class (hidden via CSS, except while
+// focused) so the cell reads as blank instead.
+const emptyDateCellClass = (value) => (value ? "" : " tabular-cell-input--empty-date");
+
 // ── Phone input: formats for display, normalises to E.164 on blur ─────────────────
 const PhoneInputRow = ({ value, onCommit, style }) => {
   const [raw, setRaw] = React.useState(() => formatPhone(value));
@@ -4374,7 +4380,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
         return (
           <td key={`${row.key}-startDate`}>
             <input
-              className="tabular-cell-input"
+              className={`tabular-cell-input${emptyDateCellClass(startDate)}`}
               type="date"
               value={startDate}
               onChange={(e) => updateOwnershipTableDraft(row.key, { startDate: e.target.value })}
@@ -4387,7 +4393,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
         return (
           <td key={`${row.key}-endDate`}>
             <input
-              className="tabular-cell-input"
+              className={`tabular-cell-input${emptyDateCellClass(endDate)}`}
               type="date"
               value={endDate}
               onChange={(e) => updateOwnershipTableDraft(row.key, { endDate: e.target.value })}
@@ -4445,7 +4451,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
         return (
           <td key={`${row.key}-${field.fieldId}`}>
             <input
-              className="tabular-cell-input"
+              className={`tabular-cell-input${field.dataType === "date" ? emptyDateCellClass(tableFieldToString(field, currentVal)) : ""}`}
               type={dataTypeToHtmlInput(field.dataType)}
               value={tableFieldToString(field, currentVal)}
               onChange={(e) => updateOwnershipTableDraft(row.key, { customFields: { ...customFields, [field.fieldId]: parseTableFieldValue(field, e.target.value) } })}
@@ -4730,7 +4736,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
           return (
             <td key={`${row.key}-${field.fieldId}`}>
               <input
-                className="tabular-cell-input"
+                className={`tabular-cell-input${field.dataType === "date" ? emptyDateCellClass(tableFieldToString(field, currentVal)) : ""}`}
                 type={dataTypeToHtmlInput(field.dataType)}
                 value={tableFieldToString(field, currentVal)}
                 onChange={(e) => {
