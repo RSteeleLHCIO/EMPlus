@@ -1742,6 +1742,7 @@ function isFilterEmpty(filter) {
   if (filter.type === "enum") return !(filter.selected?.length);
   if (filter.type === "range") return filter.min === "" && filter.max === "";
   if (filter.type === "daterange") return !filter.from && !filter.to;
+  if (filter.type === "date") return !filter.value;
   return true;
 }
 
@@ -1761,12 +1762,18 @@ function formatFilterSummary(filter) {
     if (filter.to) parts.push(`to ${filter.to}`);
     return parts.join(" ");
   }
+  if (filter.type === "date") return filter.value ? `as of ${filter.value}` : "";
   return "";
 }
 
 function getColumnFilterConfig(column) {
   const key = column.key;
   if (key === "status" || key === "actions") return { filterType: null };
+  // The "Ownership Records" virtual column is the one exception to every other filter
+  // type: instead of narrowing/excluding rows, its "filter" is an as-of date used to pick
+  // which ownership records are effective for the summary shown in that column (see
+  // ownershipAsOfRels in EntityApp's main component).
+  if (key === ENTITY_OWNERSHIP_SUMMARY_FIELD.fieldId) return { filterType: "date" };
   if (key === "type") return { filterType: "enum", enumOptions: [{ value: "entity", label: "Entity" }, { value: "person", label: "Person" }] };
   if (key === "legalStatus") return { filterType: "enum", enumOptions: ["Good Standing", "Dormant", "Dissolved", "Suspended"].map((v) => ({ value: v, label: v })) };
   if (key === "personStatus") return { filterType: "enum", enumOptions: ["Active", "Inactive", "Deceased", "Former"].map((v) => ({ value: v, label: v })) };
@@ -1797,7 +1804,7 @@ function measureTextWidth(text, fontSize = 13) {
   return s.length * fontSize * 0.65;
 }
 
-function getNodeTabularValue(node, column, nodeList = [], relList = []) {
+function getNodeTabularValue(node, column, nodeList = [], relList = [], ownershipOverrideRels = null) {
   if (!node) return "";
   switch (column.key) {
     case "type": return node.kind || "";
@@ -1812,7 +1819,10 @@ function getNodeTabularValue(node, column, nodeList = [], relList = []) {
     default:
       if (!column.field) return "";
       if (column.field._virtual) {
-        return getEntityOwnershipSummary(node, nodeList, relList);
+        // When an Ownership Records as-of date filter is active, ownershipOverrideRels holds
+        // the ownership records effective on that date (across all entities), independent of
+        // relList (which may itself be a Time Machine snapshot) — see ownershipAsOfRels.
+        return getEntityOwnershipSummary(node, nodeList, ownershipOverrideRels || relList);
       }
       return node.customFields?.[column.field.fieldId] ?? "";
   }
@@ -1852,10 +1862,13 @@ function matchesTabularFilter(value, filter) {
     if (filter.to && v > filter.to) return false;
     return true;
   }
+  // "date" (Ownership Records only) never excludes rows — it only changes which ownership
+  // records are used to compute that column's value (see ownershipAsOfRels).
+  if (filter.type === "date") return true;
   return true;
 }
 
-function ColumnFilterPopover({ filterType, enumOptions, currentFilter, popoverPos, onChange, onClose }) {
+function ColumnFilterPopover({ filterType, enumOptions, currentFilter, popoverPos, onChange, onClose, asOfLoading, asOfError }) {
   const ref = React.useRef(null);
   const [placement, setPlacement] = React.useState(null);
   React.useEffect(() => {
@@ -1890,6 +1903,7 @@ function ColumnFilterPopover({ filterType, enumOptions, currentFilter, popoverPo
   const rangeMax = currentFilter?.type === "range" ? (currentFilter.max || "") : "";
   const dateFrom = currentFilter?.type === "daterange" ? (currentFilter.from || "") : "";
   const dateTo = currentFilter?.type === "daterange" ? (currentFilter.to || "") : "";
+  const asOfDate = currentFilter?.type === "date" ? (currentFilter.value || "") : "";
   const hasValue = !isFilterEmpty(currentFilter);
 
   return (
@@ -1955,6 +1969,19 @@ function ColumnFilterPopover({ filterType, enumOptions, currentFilter, popoverPo
           <label className="tabular-filter-date-label">To</label>
           <input className="tabular-filter-input" type="date" value={dateTo}
             onChange={(e) => onChange({ type: "daterange", from: dateFrom, to: e.target.value })} />
+        </div>
+      )}
+      {filterType === "date" && (
+        <div className="tabular-filter-range">
+          <label className="tabular-filter-date-label">Effective as of</label>
+          <input className="tabular-filter-input" type="date" autoFocus value={asOfDate}
+            onChange={(e) => onChange(e.target.value ? { type: "date", value: e.target.value } : null)} />
+          <p style={{ fontSize: 11, color: "#64748b", margin: "4px 0 0" }}>
+            Shows ownership records effective on this date, overriding Time Machine for this
+            column only. Clear to return to current ownership.
+          </p>
+          {asOfLoading && <p style={{ fontSize: 11, color: "#64748b", margin: "4px 0 0" }}>Loading…</p>}
+          {asOfError && <p style={{ fontSize: 11, color: "#dc2626", margin: "4px 0 0" }}>{asOfError}</p>}
         </div>
       )}
       <div className="tabular-filter-popover-footer">
@@ -2938,6 +2965,50 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewMode]);
+
+  // ── Ownership Records column as-of override ───────────────────────────────
+  // The "Ownership Records" tabular column has its own date "filter" (see
+  // getColumnFilterConfig's "date" filterType): rather than narrowing rows, it picks which
+  // ownership records are effective on that date for every entity's summary — independent
+  // of (and overriding) relList, which may itself be a Time Machine snapshot of a different
+  // date. ownershipAsOfRels holds just the "owns" relationships effective on that date,
+  // fetched in bulk via /api/directory's business-effective-dating ("effective") mode.
+  const ownershipRecordsAsOfDate = (() => {
+    const filter = tabularFilters[ENTITY_OWNERSHIP_SUMMARY_FIELD.fieldId];
+    return filter?.type === "date" ? normalizeDateInput(filter.value) : null;
+  })();
+  const [ownershipAsOfRels, setOwnershipAsOfRels] = useState(null);
+  const [ownershipAsOfLoading, setOwnershipAsOfLoading] = useState(false);
+  const [ownershipAsOfError, setOwnershipAsOfError] = useState("");
+  useEffect(() => {
+    if (!ownershipRecordsAsOfDate) {
+      setOwnershipAsOfRels(null);
+      setOwnershipAsOfLoading(false);
+      setOwnershipAsOfError("");
+      return undefined;
+    }
+    let cancelled = false;
+    setOwnershipAsOfLoading(true);
+    setOwnershipAsOfError("");
+    apiRequest("/api/directory", {
+      method: "POST",
+      body: JSON.stringify({ asOf: ownershipRecordsAsOfDate, mode: "effective" }),
+    })
+      .then((data) => {
+        if (cancelled) return;
+        setOwnershipAsOfRels((Array.isArray(data.rels) ? data.rels : []).filter((r) => r.type === "owns"));
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setOwnershipAsOfError(err.message || "Unable to load ownership records for that date.");
+        setOwnershipAsOfRels([]);
+      })
+      .finally(() => {
+        if (!cancelled) setOwnershipAsOfLoading(false);
+      });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownershipRecordsAsOfDate]);
 
   // Background ownership import - starts import and returns immediately with feedback
   const startBackgroundOwnershipImport = (rows, csvSkipped) => {
@@ -4718,7 +4789,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
         const node = row.isNew ? row.node : (tableDrafts[row.key] || row.node);
         return active.every(([key, filter]) => {
           const col = colMap.get(key);
-          return col ? matchesTabularFilter(getNodeTabularValue(node, col, nodeList, relList), filter) : true;
+          return col ? matchesTabularFilter(getNodeTabularValue(node, col, nodeList, relList, ownershipAsOfRels), filter) : true;
         });
       });
     }
@@ -4729,8 +4800,8 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
         rows = [...rows].sort((a, b) => {
           const an = a.isNew ? a.node : (tableDrafts[a.key] || a.node);
           const bn = b.isNew ? b.node : (tableDrafts[b.key] || b.node);
-          const av = getNodeTabularValue(an, col, nodeList, relList);
-          const bv = getNodeTabularValue(bn, col, nodeList, relList);
+          const av = getNodeTabularValue(an, col, nodeList, relList, ownershipAsOfRels);
+          const bv = getNodeTabularValue(bn, col, nodeList, relList, ownershipAsOfRels);
           const aBlank = av == null || String(av).trim() === "";
           const bBlank = bv == null || String(bv).trim() === "";
           if (aBlank && bBlank) return 0;
@@ -4746,7 +4817,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       }
     }
     return rows;
-  }, [tableRows, tabularFilters, tabularSort, visibleTabularColumns, tableDrafts, nodeList, relList]);
+  }, [tableRows, tabularFilters, tabularSort, visibleTabularColumns, tableDrafts, nodeList, relList, ownershipAsOfRels]);
 
   const filteredSortedOwnershipTableRows = useMemo(() => {
     let rows = ownershipTableRows;
@@ -4815,7 +4886,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       const values = visibleColumns.map((column) => {
         const raw = isOwnershipView
           ? getOwnershipTabularValue({ ...row.rel, ...(ownershipTableDrafts[row.key] || {}) }, nodeList, column)
-          : getNodeTabularValue(row.isNew ? row.node : (tableDrafts[row.key] || row.node), column, nodeList, relList);
+          : getNodeTabularValue(row.isNew ? row.node : (tableDrafts[row.key] || row.node), column, nodeList, relList, ownershipAsOfRels);
         if (raw == null) return "";
         if (Array.isArray(raw)) return raw.join(", ");
         if (typeof raw === "object") return JSON.stringify(raw);
@@ -4882,7 +4953,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }, [activeOwnershipTabularView.name, activeTabularView, clientDisplayName, clientId, filteredSortedOwnershipTableRows, filteredSortedTableRows, getFieldNoteFor, nodeList, ownershipTableDrafts, relList, tableDrafts, tabularSubMode, visibleOwnershipTabularColumns, visibleTabularColumns]);
+  }, [activeOwnershipTabularView.name, activeTabularView, clientDisplayName, clientId, filteredSortedOwnershipTableRows, filteredSortedTableRows, getFieldNoteFor, nodeList, ownershipAsOfRels, ownershipTableDrafts, relList, tableDrafts, tabularSubMode, visibleOwnershipTabularColumns, visibleTabularColumns]);
 
   // ── Column width computation ───────────────────────────────────────────────
   // Priority: 1) column.width (hand-set), 2) max data content width, 3) never > 40% of screen
@@ -4912,7 +4983,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       // Measure every row's display value — use nodeList directly (not tableRows/tableDrafts)
       // so that column widths are stable and don't shift when cell content changes at runtime.
       for (const node of nodeList) {
-        const val = String(getNodeTabularValue(node, column, nodeList, relList) ?? "");
+        const val = String(getNodeTabularValue(node, column, nodeList, relList, ownershipAsOfRels) ?? "");
         const w = measureTextWidth(val, CELL_FONT) + CELL_PAD + extraPad;
         if (w > maxW) maxW = w;
       }
@@ -4920,7 +4991,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
       return Math.min(Math.max(Math.ceil(maxW), 80), maxPx);
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visibleTabularColumns, activeTabularView, nodeList.length, tabularHeaderResizeState, tabularHeaderResizeWidth]);
+  }, [visibleTabularColumns, activeTabularView, nodeList.length, tabularHeaderResizeState, tabularHeaderResizeWidth, ownershipAsOfRels]);
 
   const ownershipTabularColumnWidths = useMemo(() => {
     const maxPx = (typeof window !== "undefined" ? window.innerWidth : 1280) * 0.4;
@@ -5340,7 +5411,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
             if (!applicable) {
               return <td key={`${row.key}-${field.fieldId}`} className="tabular-na">-</td>;
             }
-            const virtualValue = getEntityOwnershipSummary(rowNode, nodeList, relList);
+            const virtualValue = getEntityOwnershipSummary(rowNode, nodeList, ownershipAsOfRels || relList);
             return (
               <td
                 key={`${row.key}-${field.fieldId}`}
@@ -5437,6 +5508,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     }
   }, [
     nodeList,
+    ownershipAsOfRels,
     relList,
     parseTableFieldValue,
     removeTableNewRow,
@@ -8153,6 +8225,8 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                       popoverPos={tabularFilterPopoverPos}
                       onChange={(f) => setTabularFilters((p) => ({ ...p, [openTabularFilterKey]: f }))}
                       onClose={() => setOpenTabularFilterKey(null)}
+                      asOfLoading={ownershipAsOfLoading}
+                      asOfError={ownershipAsOfError}
                     />
                   );
                 })()}

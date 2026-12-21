@@ -685,6 +685,56 @@ const dedupeOwnershipRows = (rows) => {
   return [...map.values()];
 };
 
+// Resolves raw EMPlusOwnershipHistory rows ("owns" type) down to one winning ownership
+// "set" (setId) per (owned entity, effectiveFrom date) pair, and one winning row per
+// (set, owner) pair. Two setIds sharing the same effectiveFrom for the same owned entity
+// represent the same correction recorded twice (e.g. a stale set an "update-period" edit
+// left behind), not two distinct historical periods — only the most recently changed one
+// (by changedAt) should count, and only its most recently changed row per owner.
+// This mirrors the resolution GET /api/ownership/history/:entityId already applied for
+// the ownership editor, so asOf-dated lookups (Time Machine "effective" mode, the
+// Ownership Records tabular column, etc.) agree with what the editor shows.
+export const resolveOwnershipHistoryRows = (historyRows) => {
+  const ownsRows = (historyRows || []).filter((r) => r.type === "owns" && r.setId);
+  const passthrough = (historyRows || []).filter((r) => r.type === "owns" && !r.setId);
+
+  // Collapse duplicate owner rows within the same set, keeping the one most recently changed.
+  const latestRowBySetOwner = new Map(); // `${setId}\u0000${from}` -> row
+  ownsRows.forEach((r) => {
+    const key = `${r.setId}\u0000${r.from}`;
+    const existing = latestRowBySetOwner.get(key);
+    if (!existing || (r.changedAt || "") >= (existing.changedAt || "")) {
+      latestRowBySetOwner.set(key, r);
+    }
+  });
+
+  // Determine each set's owned entity, effectiveFrom, and latest changedAt among its rows.
+  const setMeta = new Map(); // setId -> { to, effectiveFrom, changedAt }
+  latestRowBySetOwner.forEach((r) => {
+    const existing = setMeta.get(r.setId);
+    const changedAt = r.changedAt || "";
+    if (!existing) {
+      setMeta.set(r.setId, { to: r.to, effectiveFrom: r.effectiveFrom, changedAt });
+    } else if (changedAt > existing.changedAt) {
+      existing.changedAt = changedAt;
+    }
+  });
+
+  // Pick the most-recently-changed set for each (owned entity, effectiveFrom) pair.
+  const bestSetIdByToDate = new Map(); // `${to}\u0000${effectiveFrom}` -> { setId, changedAt }
+  setMeta.forEach((meta, setId) => {
+    const key = `${meta.to}\u0000${meta.effectiveFrom}`;
+    const existing = bestSetIdByToDate.get(key);
+    if (!existing || meta.changedAt > existing.changedAt) {
+      bestSetIdByToDate.set(key, { setId, changedAt: meta.changedAt });
+    }
+  });
+
+  const winningSetIds = new Set([...bestSetIdByToDate.values()].map((v) => v.setId));
+  const resolved = [...latestRowBySetOwner.values()].filter((r) => winningSetIds.has(r.setId));
+  return [...resolved, ...passthrough];
+};
+
 const validateOwnershipSet = (rows, ownedId = null) => {
   const EPS = 0.0001;
   const total = rows.reduce((sum, row) => sum + (Number(row.percent) || 0), 0);
@@ -708,7 +758,7 @@ const listOwnershipRows = async (clientId, asOf = null) => {
         queryOwnershipHistory(clientId),
         queryOwnershipCurrent(clientId),
       ]);
-      const ownsRows = historyRows.filter((r) => r.type === "owns");
+      const ownsRows = resolveOwnershipHistoryRows(historyRows);
 
       // Compute effectiveTo for each row: the start of the next ownership set for the same owned entity.
       const startsByTo = {};
@@ -2307,11 +2357,14 @@ app.get("/api/ownership/history/:entityId", async (req, res) => {
     // to history (via batchPutOwnershipHistory), so history is the single source of truth
     // for all periods including the current one. Querying current as well would double-count.
     const historyRows = await queryOwnershipHistory(client);
-    const historyForEntity = historyRows.filter((r) => r.type === "owns" && r.to === toId);
+    // resolveOwnershipHistoryRows collapses duplicate owner rows within the same set and,
+    // when two setIds share the same effectiveFrom for this entity (e.g. a stale set an
+    // "update-period" edit left behind), keeps only the one most recently changed — so
+    // each setId remaining below maps unambiguously to one ownership period.
+    const historyForEntity = resolveOwnershipHistoryRows(historyRows).filter((r) => r.to === toId);
 
     // Group records by setId to get distinct ownership periods
     const periodsBySetId = new Map();
-
     historyForEntity.forEach((row) => {
       if (!row.setId) return;
       if (!periodsBySetId.has(row.setId)) {
@@ -2323,43 +2376,11 @@ app.get("/api/ownership/history/:entityId", async (req, res) => {
           changedBy: row.changedBy || null,
         });
       }
-      const period = periodsBySetId.get(row.setId);
-      // changedAt is recorded per row so same-period duplicate owner rows (a data
-      // artifact some past edits could leave behind) can be de-duplicated below by
-      // keeping only the most recently changed row for each owner.
-      period.owners.push({ from: row.from, percent: row.percent, changedAt: row.changedAt || null });
-      // Track the period's own changedAt as the latest of its rows, so date-collision
-      // resolution below prefers whichever period was actually edited most recently.
-      if ((row.changedAt || "") > (period.changedAt || "")) period.changedAt = row.changedAt || null;
-    });
-
-    // A period must never have more than one ownership record for the same owner —
-    // keep only the most recently changed row per owner.
-    periodsBySetId.forEach((period) => {
-      const latestByOwner = new Map();
-      period.owners.forEach((owner) => {
-        const existing = latestByOwner.get(owner.from);
-        if (!existing || (owner.changedAt || "") >= (existing.changedAt || "")) {
-          latestByOwner.set(owner.from, owner);
-        }
-      });
-      period.owners = Array.from(latestByOwner.values()).map(({ from, percent }) => ({ from, percent }));
-    });
-
-    // An effective date is a point in time — two setIds sharing the same effectiveFrom
-    // represent the same correction made twice (e.g. an older "update-period" edit that
-    // left its prior rows behind), not two distinct historical periods. Keep only the
-    // most recently changed setId for each date.
-    const latestBySameDate = new Map();
-    periodsBySetId.forEach((period) => {
-      const existing = latestBySameDate.get(period.effectiveFrom);
-      if (!existing || (period.changedAt || "") >= (existing.changedAt || "")) {
-        latestBySameDate.set(period.effectiveFrom, period);
-      }
+      periodsBySetId.get(row.setId).owners.push({ from: row.from, percent: row.percent });
     });
 
     // Convert to array and sort by effectiveFrom (oldest first for computing effectiveTo)
-    let periods = Array.from(latestBySameDate.values()).sort((a, b) => {
+    let periods = Array.from(periodsBySetId.values()).sort((a, b) => {
       const aDate = a.effectiveFrom || "0001-01-01";
       const bDate = b.effectiveFrom || "0001-01-01";
       return aDate.localeCompare(bDate); // oldest first
