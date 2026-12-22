@@ -57,6 +57,7 @@ import {
 import {
   getUser,
   putUser,
+  deleteUser,
   listUsersByClient,
   countUsersByClient,
 } from "./authClient.js";
@@ -3276,30 +3277,64 @@ app.get("/api/auth/users/directory", async (req, res) => {
 });
 
 // PATCH /api/auth/users/:loginId — change a user's role and/or name (admin only).
-// Only users belonging to req.auth.clientId may be updated.
+// Only users belonging to req.auth.clientId may be updated. Accepts an optional
+// `password` to let an admin reset another user's (or their own) password.
 app.patch("/api/auth/users/:loginId", requireAdmin, async (req, res) => {
   try {
     const client = req.auth.clientId;
     const targetId = String(req.params.loginId).toLowerCase().trim();
-    const { role, name } = req.body || {};
-    if (role === undefined && name === undefined) {
-      return res.status(400).json({ error: "role or name is required" });
+    const { role, name, password } = req.body || {};
+    if (role === undefined && name === undefined && password === undefined) {
+      return res.status(400).json({ error: "role, name, or password is required" });
     }
     if (role !== undefined && role !== "admin" && role !== "user") {
       return res.status(400).json({ error: "role must be \"admin\" or \"user\"" });
     }
+    if (password !== undefined && !password) {
+      return res.status(400).json({ error: "password cannot be empty" });
+    }
     const user = await getUser(targetId);
     if (!user) return res.status(404).json({ error: "User not found" });
     if (user.clientId !== client) return res.status(403).json({ error: "User belongs to a different client" });
+    const passwordHash = password !== undefined ? await bcrypt.hash(password, 10) : undefined;
     const updated = {
       ...user,
       ...(role !== undefined && { role }),
       ...(name !== undefined && { name: String(name).trim() }),
+      ...(passwordHash !== undefined && { passwordHash }),
     };
     await putUser(updated);
     res.json({ loginId: updated.loginId, clientId: updated.clientId, role: updated.role || "user", name: updated.name || "" });
   } catch (err) {
     console.error("/api/auth/users/:loginId PATCH error", err);
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// DELETE /api/auth/users/:loginId — remove a user from this client (admin only).
+// Blocks deleting your own account (avoids locking yourself out) and blocks
+// deleting the client's last remaining admin (avoids an orphaned client).
+app.delete("/api/auth/users/:loginId", requireAdmin, async (req, res) => {
+  try {
+    const client = req.auth.clientId;
+    const targetId = String(req.params.loginId).toLowerCase().trim();
+    if (targetId === req.auth.loginId) {
+      return res.status(400).json({ error: "You cannot delete your own account" });
+    }
+    const user = await getUser(targetId);
+    if (!user) return res.status(404).json({ error: "User not found" });
+    if (user.clientId !== client) return res.status(403).json({ error: "User belongs to a different client" });
+    if (user.role === "admin") {
+      const clientUsers = await listUsersByClient(client);
+      const otherAdmins = clientUsers.filter((u) => u.role === "admin" && u.loginId !== targetId);
+      if (otherAdmins.length === 0) {
+        return res.status(400).json({ error: "Cannot delete the only admin for this client" });
+      }
+    }
+    await deleteUser(targetId);
+    res.json({ loginId: targetId });
+  } catch (err) {
+    console.error("/api/auth/users/:loginId DELETE error", err);
     res.status(err.status || 500).json({ error: err.message });
   }
 });

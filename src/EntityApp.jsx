@@ -2400,6 +2400,12 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
   const [addUserBusy, setAddUserBusy] = useState(false);
   const [addUserError, setAddUserError] = useState("");
   const [addUserSuccess, setAddUserSuccess] = useState("");
+  const [resetPasswordPrompt, setResetPasswordPrompt] = useState(null);
+  const [resetPasswordDraft, setResetPasswordDraft] = useState({ password: "", confirm: "" });
+  const [resetPasswordBusy, setResetPasswordBusy] = useState(false);
+  const [resetPasswordError, setResetPasswordError] = useState("");
+  const [deleteUserPrompt, setDeleteUserPrompt] = useState(null);
+  const [deleteUserBusy, setDeleteUserBusy] = useState(false);
   const [accountInfoOpen, setAccountInfoOpen] = useState(false);
   const [accountInfoDraft, setAccountInfoDraft] = useState({ name: "", email: "", cellPhone: "", workPhone: "" });
   const [accountInfoBusy, setAccountInfoBusy] = useState(false);
@@ -6789,6 +6795,10 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                           setAddUserSuccess("");
                           setManageUsersError("");
                           setEmulateUserPrompt(null);
+                          setResetPasswordPrompt(null);
+                          setResetPasswordDraft({ password: "", confirm: "" });
+                          setResetPasswordError("");
+                          setDeleteUserPrompt(null);
                           setManageUsersOpen(true);
                           setManageUsersLoading(true);
                           try {
@@ -11254,13 +11264,13 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                         <td style={{ padding: "7px 8px", color: u.role === "admin" ? "#7c3aed" : "#6b7280" }}>
                           {u.role === "admin" ? "Admin" : "User"}
                         </td>
-                        <td style={{ padding: "7px 0", textAlign: "right" }}>
+                        <td style={{ padding: "7px 0", textAlign: "right", whiteSpace: "nowrap" }}>
                           {!isSelf && (
                             <button
                               style={{
                                 fontSize: 12, padding: "3px 10px", borderRadius: 4, cursor: isUpdating ? "default" : "pointer",
                                 border: "1px solid #d1d5db", background: isUpdating ? "#f9fafb" : "#fff",
-                                color: isUpdating ? "#9ca3af" : "#374151",
+                                color: isUpdating ? "#9ca3af" : "#374151", marginLeft: 6,
                               }}
                               disabled={isUpdating}
                               onClick={async () => {
@@ -11282,6 +11292,38 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                               }}
                             >
                               {isUpdating ? "Saving…" : u.role === "admin" ? "Make User" : "Make Admin"}
+                            </button>
+                          )}
+                          <button
+                            style={{
+                              fontSize: 12, padding: "3px 10px", borderRadius: 4, cursor: isUpdating ? "default" : "pointer",
+                              border: "1px solid #d1d5db", background: isUpdating ? "#f9fafb" : "#fff",
+                              color: isUpdating ? "#9ca3af" : "#374151", marginLeft: 6,
+                            }}
+                            disabled={isUpdating}
+                            onClick={() => {
+                              setManageUsersError("");
+                              setResetPasswordError("");
+                              setResetPasswordDraft({ password: "", confirm: "" });
+                              setResetPasswordPrompt(u);
+                            }}
+                          >
+                            Reset Password
+                          </button>
+                          {!isSelf && (
+                            <button
+                              style={{
+                                fontSize: 12, padding: "3px 10px", borderRadius: 4, cursor: isUpdating ? "default" : "pointer",
+                                border: "1px solid #fecaca", background: isUpdating ? "#f9fafb" : "#fff",
+                                color: isUpdating ? "#9ca3af" : "#dc2626", marginLeft: 6,
+                              }}
+                              disabled={isUpdating}
+                              onClick={() => {
+                                setManageUsersError("");
+                                setDeleteUserPrompt(u);
+                              }}
+                            >
+                              Delete
                             </button>
                           )}
                         </td>
@@ -11338,6 +11380,122 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                     }}
                   >
                     {emulateUserBusy ? "Starting…" : "Start emulating"}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {resetPasswordPrompt && (
+              <div style={{
+                marginBottom: 16, padding: 12, border: "1px solid #d1d5db",
+                borderRadius: 6, background: "#f9fafb",
+              }}>
+                <div style={{ fontSize: 13, lineHeight: 1.5, marginBottom: 10, color: "#374151" }}>
+                  Set a new password for <strong>{resetPasswordPrompt.name ? `${resetPasswordPrompt.name} (${resetPasswordPrompt.loginId})` : resetPasswordPrompt.loginId}</strong>.
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  <div>
+                    <label className="form-label" style={{ fontSize: 12 }}>New Password</label>
+                    <input
+                      className="form-input"
+                      type="password"
+                      value={resetPasswordDraft.password}
+                      onChange={(e) => setResetPasswordDraft((p) => ({ ...p, password: e.target.value }))}
+                      autoComplete="new-password"
+                      autoFocus
+                    />
+                  </div>
+                  <div>
+                    <label className="form-label" style={{ fontSize: 12 }}>Confirm</label>
+                    <input
+                      className="form-input"
+                      type="password"
+                      value={resetPasswordDraft.confirm}
+                      onChange={(e) => setResetPasswordDraft((p) => ({ ...p, confirm: e.target.value }))}
+                      autoComplete="new-password"
+                    />
+                  </div>
+                </div>
+                {resetPasswordError && (
+                  <div style={{ color: "#dc2626", fontSize: 13, marginTop: 8 }}>{resetPasswordError}</div>
+                )}
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 12 }}>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={resetPasswordBusy}
+                    onClick={() => setResetPasswordPrompt(null)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    disabled={resetPasswordBusy}
+                    onClick={async () => {
+                      const { password, confirm } = resetPasswordDraft;
+                      if (!password) { setResetPasswordError("Password is required."); return; }
+                      if (password !== confirm) { setResetPasswordError("Passwords do not match."); return; }
+                      setResetPasswordError("");
+                      setResetPasswordBusy(true);
+                      try {
+                        await apiRequest(`/api/auth/users/${encodeURIComponent(resetPasswordPrompt.loginId)}`, {
+                          method: "PATCH",
+                          body: JSON.stringify({ password }),
+                        });
+                        setResetPasswordPrompt(null);
+                      } catch (err) {
+                        setResetPasswordError(err.message);
+                      } finally {
+                        setResetPasswordBusy(false);
+                      }
+                    }}
+                  >
+                    {resetPasswordBusy ? "Saving…" : "Save Password"}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {deleteUserPrompt && (
+              <div style={{
+                marginBottom: 16, padding: 12, border: "1px solid #fecaca",
+                borderRadius: 6, background: "#fef2f2", color: "#7f1d1d",
+              }}>
+                <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+                  Delete <strong>{deleteUserPrompt.name ? `${deleteUserPrompt.name} (${deleteUserPrompt.loginId})` : deleteUserPrompt.loginId}</strong>? This cannot be undone.
+                </div>
+                {manageUsersError && (
+                  <div style={{ color: "#dc2626", fontSize: 13, marginTop: 8 }}>{manageUsersError}</div>
+                )}
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 12 }}>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={deleteUserBusy}
+                    onClick={() => setDeleteUserPrompt(null)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    disabled={deleteUserBusy}
+                    onClick={async () => {
+                      setManageUsersError("");
+                      setDeleteUserBusy(true);
+                      try {
+                        await apiRequest(`/api/auth/users/${encodeURIComponent(deleteUserPrompt.loginId)}`, {
+                          method: "DELETE",
+                        });
+                        setManageUsersList((prev) => prev.filter((x) => x.loginId !== deleteUserPrompt.loginId));
+                        setDeleteUserPrompt(null);
+                      } catch (err) {
+                        setManageUsersError(err.message);
+                      } finally {
+                        setDeleteUserBusy(false);
+                      }
+                    }}
+                  >
+                    {deleteUserBusy ? "Deleting…" : "Delete User"}
                   </Button>
                 </div>
               </div>
