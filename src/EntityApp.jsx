@@ -2031,6 +2031,7 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
     }
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [signOutBusy, setSignOutBusy] = useState(false);
   const [serverBuildInfo, setServerBuildInfo] = useState(null);
   const [showStats, setShowStats] = useState(false);
   // ── Time Machine: read-only, audit-dated (as-recorded) snapshot of Directory/Tabular ──
@@ -6864,10 +6865,29 @@ export default function EntityApp({ token, clientId: clientIdProp, onSignOut, on
                     <div className="settings-menu-divider" />
                     <button
                       className="settings-menu-item settings-menu-item--danger"
-                      onClick={() => { setSettingsOpen(false); if (onSignOut) onSignOut(); }}
+                      disabled={signOutBusy}
+                      onClick={async () => {
+                        if (signOutBusy) return;
+                        setSignOutBusy(true);
+                        // Flush any pending/debounced table-row saves *while still mounted* so the
+                        // requests (and their React state updates) complete normally, instead of
+                        // firing in the background after the whole app unmounts underneath them —
+                        // with ~100+ rows in flight at once that pattern could leave the tab busy
+                        // reconciling for several seconds, which looks like a freeze. Keep the menu
+                        // open (with a "Saving…" label below) so that wait is visible, not silent.
+                        try {
+                          await flushTableRowSaves();
+                        } catch (err) {
+                          console.error("Failed to save pending changes before sign out", err);
+                        } finally {
+                          setSignOutBusy(false);
+                          setSettingsOpen(false);
+                          if (onSignOut) onSignOut();
+                        }
+                      }}
                     >
                       <LogOut size={15} />
-                      Sign out
+                      {signOutBusy ? "Saving…" : "Sign out"}
                     </button>
                     <div className="settings-menu-divider" />
                     <div className="settings-menu-version">
